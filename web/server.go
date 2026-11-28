@@ -19,6 +19,7 @@ import (
 	"html/template"
 	"io/fs"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"strconv"
@@ -51,7 +52,7 @@ const (
 
 // Config configures a Server.
 type Config struct {
-	// Addr is the TCP address to listen on, e.g. "127.0.0.1:8080".
+	// Addr is the TCP address to listen on, e.g. "127.0.0.1:8468".
 	Addr string
 	// Password opens a session. It must not be empty.
 	Password string
@@ -60,6 +61,9 @@ type Config struct {
 	// Status returns the scanner's current counters, as a value that
 	// encodes to a JSON object. It is served as it is.
 	Status func() any
+	// SetCrawling pauses (false) or resumes (true) the scanner. The new state
+	// must show in what Status returns.
+	SetCrawling func(enabled bool) error
 }
 
 // Server is the HTTP server. Create one with New and start it with Run.
@@ -84,8 +88,8 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Password == "" {
 		return nil, errors.New("web: the password is empty; set WEB_PASSWORD")
 	}
-	if cfg.Store == nil || cfg.Status == nil {
-		return nil, errors.New("web: Store and Status are required")
+	if cfg.Store == nil || cfg.Status == nil || cfg.SetCrawling == nil {
+		return nil, errors.New("web: Store, Status and SetCrawling are required")
 	}
 	static, err := fs.Sub(staticFiles, "static")
 	if err != nil {
@@ -150,6 +154,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/torrents", s.api(s.listTorrents))
 	mux.Handle("GET /api/torrents/{infohash}", s.api(s.getTorrent))
 	mux.Handle("GET /api/stats", s.api(s.stats))
+	mux.Handle("POST /api/crawling", s.api(s.setCrawling))
 	return secure(mux)
 }
 
@@ -474,6 +479,32 @@ func (s *Server) getTorrent(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.cfg.Status())
+}
+
+// setCrawling pauses or resumes the scanner. It is the one request that
+// changes something, so besides the session it insists on a JSON body: a page
+// on another site cannot send that without the browser asking first, which
+// backs up the SameSite cookie against forged requests.
+func (s *Server) setCrawling(w http.ResponseWriter, r *http.Request) {
+	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
+		writeError(w, http.StatusUnsupportedMediaType, "the body must be application/json")
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || req.Enabled == nil {
+		writeError(w, http.StatusBadRequest, `the body must be {"enabled": true} or {"enabled": false}`)
+		return
+	}
+	if err := s.cfg.SetCrawling(*req.Enabled); err != nil {
+		log.Printf("web: switching crawling: %v", err)
+		writeError(w, http.StatusInternalServerError, "could not save the setting")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"crawling": *req.Enabled})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -15,11 +15,13 @@ const MAX_FILES_SHOWN = 2000;
 const list = document.getElementById("torrents");
 const olderButton = document.getElementById("older");
 const statusLine = document.getElementById("status");
+const crawlingButton = document.getElementById("crawling");
 const notice = document.getElementById("notice");
 const empty = document.getElementById("empty");
 
 let newestId = 0;
 let oldestId = 0;
+let crawling = true;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -48,6 +50,21 @@ async function getJSON(url) {
   const response = await fetch(url, { credentials: "same-origin" });
   if (response.status === 401) {
     // The session ended, most likely because the scanner was restarted.
+    window.location.assign("/login");
+    throw new Error("not logged in");
+  }
+  if (!response.ok) throw new Error("HTTP " + response.status);
+  return response.json();
+}
+
+async function postJSON(url, body) {
+  const response = await fetch(url, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (response.status === 401) {
     window.location.assign("/login");
     throw new Error("not logged in");
   }
@@ -125,13 +142,35 @@ function showNewer(torrents) {
 }
 
 function showStatus(stats) {
+  // The switch follows the scanner, not the last click: another tab or a
+  // restart may have changed it.
+  crawling = stats.crawling;
+  crawlingButton.textContent = crawling ? "Pause crawling" : "Resume crawling";
+  crawlingButton.classList.toggle("paused", !crawling);
+  crawlingButton.hidden = false;
+  statusLine.classList.toggle("paused", !crawling);
+
   const parts = [
     stats.stored + " stored",
     "found " + stats.torrents_ok + " since start",
     "hash queue " + stats.hash_queue + "/" + stats.hash_queue_limit,
     "workers " + stats.workers_busy + "/" + stats.workers,
   ];
+  if (!crawling) parts.unshift("paused");
   statusLine.textContent = parts.join(" | ");
+}
+
+async function toggleCrawling() {
+  crawlingButton.disabled = true;
+  try {
+    await postJSON("/api/crawling", { enabled: !crawling });
+    await refresh();
+  } catch (err) {
+    notice.textContent = "Could not switch crawling. Try again.";
+    notice.hidden = false;
+  } finally {
+    crawlingButton.disabled = false;
+  }
 }
 
 async function refresh() {
@@ -173,6 +212,7 @@ async function start() {
     notice.hidden = false;
   }
   olderButton.addEventListener("click", loadOlder);
+  crawlingButton.addEventListener("click", toggleCrawling);
   await refresh();
   setInterval(refresh, POLL_MS);
 }

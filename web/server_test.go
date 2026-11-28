@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +26,10 @@ type fixture struct {
 	store  *store.Store
 	url    string
 	client *http.Client // keeps cookies, does not follow redirects
+
+	// The scanner's switch as the server sees it.
+	crawling    atomic.Bool
+	switchError atomic.Value // error for SetCrawling to return, if set
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -34,11 +40,20 @@ func newFixture(t *testing.T) *fixture {
 	}
 	t.Cleanup(func() { db.Close() })
 
+	f := &fixture{t: t, store: db}
+	f.crawling.Store(true)
 	srv, err := New(Config{
 		Addr:     "127.0.0.1:0",
 		Password: password,
 		Store:    db,
-		Status:   func() any { return map[string]int{"stored": 7} },
+		Status:   func() any { return map[string]any{"stored": 7, "crawling": f.crawling.Load()} },
+		SetCrawling: func(enabled bool) error {
+			if err, _ := f.switchError.Load().(error); err != nil {
+				return err
+			}
+			f.crawling.Store(enabled)
+			return nil
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -50,12 +65,30 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &fixture{t: t, store: db, url: ts.URL, client: &http.Client{
+	f.url = ts.URL
+	f.client = &http.Client{
 		Jar: jar,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-	}}
+	}
+	return f
+}
+
+// postBody sends a POST with the given content type and returns the status
+// and the body.
+func (f *fixture) postBody(path, contentType, body string) (int, string) {
+	f.t.Helper()
+	resp, err := f.client.Post(f.url+path, contentType, strings.NewReader(body))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return resp.StatusCode, string(out)
 }
 
 func hash(b byte) [20]byte {
@@ -142,7 +175,7 @@ func ids(torrents []torrentJSON) []int64 {
 
 func TestNewRejectsEmptyPassword(t *testing.T) {
 	f := newFixture(t)
-	_, err := New(Config{Addr: ":0", Store: f.store, Status: func() any { return nil }})
+	_, err := New(Config{Addr: ":0", Store: f.store, Status: func() any { return nil }, SetCrawling: func(bool) error { return nil }})
 	if err == nil || !strings.Contains(err.Error(), "WEB_PASSWORD") {
 		t.Errorf("err = %v, want one that names WEB_PASSWORD", err)
 	}
@@ -417,5 +450,87 @@ func TestHostileNamesStayData(t *testing.T) {
 	_, js := f.get("/static/app.js")
 	if strings.Contains(js, "innerHTML") || strings.Contains(js, "insertAdjacentHTML") || strings.Contains(js, "document.write") {
 		t.Error("app.js builds HTML from strings")
+	}
+}
+
+func TestCrawlingSwitch(t *testing.T) {
+	f := newFixture(t)
+
+	// Without a session the switch does not move.
+	if status, _ := f.postBody("/api/crawling", "application/json", `{"enabled":false}`); status != http.StatusUnauthorized {
+		t.Errorf("without a session: status %d, want 401", status)
+	}
+	if !f.crawling.Load() {
+		t.Fatal("crawling was switched off without a session")
+	}
+	f.login()
+
+	status, body := f.postBody("/api/crawling", "application/json", `{"enabled":false}`)
+	if status != http.StatusOK || !strings.Contains(body, `"crawling":false`) {
+		t.Errorf("pausing: status %d, body %s", status, body)
+	}
+	if f.crawling.Load() {
+		t.Error("the scanner was not paused")
+	}
+	if _, stats := f.get("/api/stats"); !strings.Contains(stats, `"crawling":false`) {
+		t.Errorf("stats after pausing: %s", stats)
+	}
+
+	status, body = f.postBody("/api/crawling", "application/json; charset=utf-8", `{"enabled":true}`)
+	if status != http.StatusOK || !strings.Contains(body, `"crawling":true`) {
+		t.Errorf("resuming: status %d, body %s", status, body)
+	}
+	if !f.crawling.Load() {
+		t.Error("the scanner was not resumed")
+	}
+}
+
+func TestCrawlingSwitchRefusesBadRequests(t *testing.T) {
+	f := newFixture(t)
+	f.login()
+
+	cases := []struct {
+		contentType, body string
+		want              int
+	}{
+		// What a form on another site could send: refused for its type.
+		{"application/x-www-form-urlencoded", "enabled=false", http.StatusUnsupportedMediaType},
+		{"text/plain", `{"enabled":false}`, http.StatusUnsupportedMediaType},
+		{"", `{"enabled":false}`, http.StatusUnsupportedMediaType},
+		{"application/json", ``, http.StatusBadRequest},
+		{"application/json", `{}`, http.StatusBadRequest},
+		{"application/json", `{"enabled":"no"}`, http.StatusBadRequest},
+		{"application/json", `{"enabled":false,"extra":1}`, http.StatusBadRequest},
+		{"application/json", `not json`, http.StatusBadRequest},
+		{"application/json", `{"enabled":false,"pad":"` + strings.Repeat("x", 2000) + `"}`, http.StatusBadRequest},
+	}
+	for _, tc := range cases {
+		if status, body := f.postBody("/api/crawling", tc.contentType, tc.body); status != tc.want {
+			t.Errorf("%q %.40q: status %d, want %d (%s)", tc.contentType, tc.body, status, tc.want, strings.TrimSpace(body))
+		}
+	}
+	if !f.crawling.Load() {
+		t.Error("a refused request switched crawling off")
+	}
+	// The switch is not something a link or an image can trigger.
+	if resp, _ := f.get("/api/crawling"); resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("GET /api/crawling: status %d, want 405", resp.StatusCode)
+	}
+}
+
+func TestCrawlingSwitchReportsAFailureToSave(t *testing.T) {
+	f := newFixture(t)
+	f.login()
+	f.switchError.Store(errors.New("disk full"))
+
+	status, body := f.postBody("/api/crawling", "application/json", `{"enabled":false}`)
+	if status != http.StatusInternalServerError {
+		t.Errorf("status %d, want 500", status)
+	}
+	if strings.Contains(body, "disk full") {
+		t.Errorf("the internal error leaked to the client: %s", body)
+	}
+	if !f.crawling.Load() {
+		t.Error("crawling changed although saving failed")
 	}
 }

@@ -120,6 +120,12 @@ button.quiet, button.more {
 }
 
 button.more { margin-top: 6px; font-size: 13px; }
+
+/* The pause switch: quiet while crawling, prominent while paused. */
+#crawling { color: var(--accent); background: none; padding: 2px 0; }
+#crawling.paused { color: #ffffff; background: var(--accent); padding: 5px 12px; }
+#crawling[hidden] { display: none; }
+.status.paused { color: var(--error); }
 button:disabled { opacity: 0.6; cursor: default; }
 #older { display: block; margin: 16px auto; }
 #older[hidden] { display: none; }

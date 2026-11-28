@@ -218,13 +218,13 @@ func expectSilence(t *testing.T, conn *net.UDPConn, d time.Duration) {
 
 func expectCandidate(t *testing.T, c *Crawler) Candidate {
 	t.Helper()
-	select {
-	case cand := <-c.Candidates():
-		return cand
-	case <-time.After(2 * time.Second):
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cand, ok := c.Next(ctx)
+	if !ok {
 		t.Fatal("no candidate queued")
-		return Candidate{}
 	}
+	return cand
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -591,4 +591,131 @@ func TestPendingLimit(t *testing.T) {
 	}
 	// As slots free up, every node is eventually queried.
 	waitFor(t, "all nodes to be queried", func() bool { return len(received) == silent })
+}
+
+// Pausing stops the taking of new work from both queues and nothing else:
+// queries from other nodes are still answered, and resuming picks up the very
+// node and the very hash that were waiting.
+func TestPauseHoldsBothQueuesAndResumeContinues(t *testing.T) {
+	c := startCrawler(t, Config{})
+	a, b := dial(t, c), dial(t, c)
+
+	// Put one hash on the hash queue.
+	tid := introduce(t, a, strings.Repeat("a", 20))
+	write(t, a, bencode.Dict{
+		"t": tid, "y": "r",
+		"r": bencode.Dict{"id": strings.Repeat("a", 20), "samples": hashes('1')},
+	})
+	waitFor(t, "the hash to be queued", func() bool { return c.HashQueueLen() == 1 })
+
+	c.SetPaused(true)
+	if !c.Paused() {
+		t.Fatal("Paused is false after SetPaused(true)")
+	}
+
+	// The hash queue is not served.
+	short, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if cand, ok := c.Next(short); ok {
+		t.Fatalf("Next handed out %x while paused", cand.InfoHash)
+	}
+	if got := c.HashQueueLen(); got != 1 {
+		t.Errorf("hash queue = %d after a refused Next, want 1", got)
+	}
+
+	// A newly learnt node is answered and queued, but not visited.
+	write(t, b, bencode.Dict{"t": "p", "y": "q", "q": "ping", "a": bencode.Dict{"id": strings.Repeat("b", 20)}})
+	if r := readMsg(t, b); r["y"] != "r" {
+		t.Fatalf("no reply to a ping while paused: %v", r)
+	}
+	expectSilence(t, b, 300*time.Millisecond)
+	if got := c.NodeQueueLen(); got != 1 {
+		t.Errorf("node queue = %d while paused, want the one node waiting", got)
+	}
+
+	c.SetPaused(false)
+	awaitQuery(t, b, "sample_infohashes")
+	if cand := expectCandidate(t, c); cand.InfoHash != [20]byte(([]byte)(hashes('1'))) {
+		t.Errorf("after resuming Next returned %x, want the hash that was waiting", cand.InfoHash)
+	}
+}
+
+// A caller already waiting in Next when the pause comes must not be handed a
+// hash that arrives during the pause; it gets it after the resume.
+func TestPauseReachesCallersWaitingInNext(t *testing.T) {
+	c := startCrawler(t, Config{})
+	conn := dial(t, c)
+
+	got := make(chan Candidate, 1)
+	go func() {
+		if cand, ok := c.Next(context.Background()); ok {
+			got <- cand
+		}
+	}()
+	time.Sleep(100 * time.Millisecond) // let it block on the empty queue
+	c.SetPaused(true)
+
+	// A hash arrives during the pause, by way of an announce.
+	sender, infoHash := strings.Repeat("s", 20), strings.Repeat("h", 20)
+	r := roundTrip(t, conn, bencode.Dict{
+		"t": "t1", "y": "q", "q": "get_peers", "a": bencode.Dict{"id": sender, "info_hash": infoHash},
+	})
+	token, _ := bencode.Str(bencode.Sub(r, "r"), "token")
+	write(t, conn, bencode.Dict{
+		"t": "t2", "y": "q", "q": "announce_peer",
+		"a": bencode.Dict{"id": sender, "info_hash": infoHash, "port": 7000, "token": token},
+	})
+	waitFor(t, "the announced hash to be queued", func() bool { return c.HashQueueLen() == 1 })
+
+	select {
+	case cand := <-got:
+		t.Fatalf("a waiting caller was handed %x during the pause", cand.InfoHash)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	c.SetPaused(false)
+	select {
+	case cand := <-got:
+		if string(cand.InfoHash[:]) != infoHash {
+			t.Errorf("got %x, want the announced hash", cand.InfoHash)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the waiting caller got nothing after the resume")
+	}
+}
+
+// A crawler that starts paused sends nothing at all, not even to its
+// bootstrap nodes, and enters the network once it is resumed.
+func TestStartingPaused(t *testing.T) {
+	router, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer router.Close()
+
+	c, err := New(Config{Addr: "127.0.0.1:0", Rate: 1000, AllowPrivate: true, Bootstrap: []string{router.LocalAddr().String()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetPaused(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+
+	expectSilence(t, router, 400*time.Millisecond)
+	if got := c.Stats.PacketsOut.Load(); got != 0 {
+		t.Errorf("a paused crawler sent %d packets", got)
+	}
+
+	c.SetPaused(false)
+	router.SetReadDeadline(time.Now().Add(bootstrapEvery + 3*time.Second))
+	buf := make([]byte, 2048)
+	n, err := router.Read(buf)
+	if err != nil {
+		t.Fatalf("no bootstrap query after resuming: %v", err)
+	}
+	if q, _, _ := bencode.DecodeDict(buf[:n]); q["q"] != "find_node" {
+		t.Errorf("first packet after resuming = %v, want find_node", q)
+	}
 }

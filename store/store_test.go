@@ -253,3 +253,39 @@ func TestConcurrentWritersAndReaders(t *testing.T) {
 		t.Errorf("Count = %d, want %d", n, writers*each)
 	}
 }
+
+func TestSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if v, ok, err := s.Setting(ctx, "crawling.enabled"); v != "" || ok || err != nil {
+		t.Errorf("unset setting = %q, %v, %v; want absent", v, ok, err)
+	}
+	for _, want := range []string{"false", "true", "false"} {
+		if err := s.SetSetting("crawling.enabled", want); err != nil {
+			t.Fatal(err)
+		}
+		if v, ok, err := s.Setting(ctx, "crawling.enabled"); v != want || !ok || err != nil {
+			t.Errorf("setting = %q, %v, %v; want %q", v, ok, err, want)
+		}
+	}
+	// Keys are independent of each other.
+	if err := s.SetSetting("other", "x"); err != nil {
+		t.Fatal(err)
+	}
+	if v, _, _ := s.Setting(ctx, "crawling.enabled"); v != "false" {
+		t.Errorf("setting changed to %q when another key was written", v)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A setting outlives the process, which is the point of keeping it here.
+	s = open(t, path)
+	if v, ok, _ := s.Setting(ctx, "crawling.enabled"); v != "false" || !ok {
+		t.Errorf("after reopening: %q, %v; want false, present", v, ok)
+	}
+}

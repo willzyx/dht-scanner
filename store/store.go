@@ -1,6 +1,6 @@
 // Package store keeps discovered torrents in a SQLite database.
 //
-// The table has columns only for what the database itself needs: an id that
+// The torrent table has columns only for what the database itself needs: an id that
 // orders the torrents, the info hash it deduplicates on and the time it
 // expires rows by. The description of a torrent, its name and files, is one
 // protobuf message (see torrent.proto) in a blob.
@@ -29,6 +29,11 @@ create table if not exists torrent (
 	data     blob    not null
 );
 create index if not exists torrent_found_at on torrent(found_at);
+
+create table if not exists setting (
+	key   text primary key,
+	value text not null
+);
 `
 
 // MaxLimit is the largest number of entries one listing returns.
@@ -70,6 +75,9 @@ type Store struct {
 	after  *sql.Stmt
 	count  *sql.Stmt
 	purge  *sql.Stmt
+
+	getSetting *sql.Stmt
+	setSetting *sql.Stmt
 }
 
 // Open opens the database file at path, creating it and its table if needed.
@@ -109,6 +117,8 @@ func (s *Store) init() error {
 		{&s.after, cols + "where id > ? order by id asc limit ?"},
 		{&s.count, "select count(*) from torrent"},
 		{&s.purge, "delete from torrent where found_at < ?"},
+		{&s.getSetting, "select value from setting where key = ?"},
+		{&s.setSetting, "insert into setting (key, value) values (?, ?) on conflict(key) do update set value = excluded.value"},
 	} {
 		stmt, err := s.db.Prepare(p.query)
 		if err != nil {
@@ -194,6 +204,30 @@ func (s *Store) Purge(cutoff time.Time) (int64, error) {
 		return 0, fmt.Errorf("store: %w", err)
 	}
 	return res.RowsAffected()
+}
+
+// Setting returns the value stored under key; ok is false if there is none.
+// Settings are the scanner's own switches, kept here so that they outlive a
+// restart.
+func (s *Store) Setting(ctx context.Context, key string) (value string, ok bool, err error) {
+	err = s.getSetting.QueryRowContext(ctx, key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("store: %w", err)
+	}
+	return value, true, nil
+}
+
+// SetSetting stores value under key, replacing what was there.
+func (s *Store) SetSetting(key, value string) error {
+	s.write.Lock()
+	defer s.write.Unlock()
+	if _, err := s.setSetting.Exec(key, value); err != nil {
+		return fmt.Errorf("store: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) query(ctx context.Context, stmt *sql.Stmt, args ...any) ([]Entry, error) {

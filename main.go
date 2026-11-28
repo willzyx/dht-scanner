@@ -7,9 +7,11 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -24,21 +26,27 @@ import (
 // passwordEnv names the environment variable holding the web page's password.
 const passwordEnv = "WEB_PASSWORD"
 
+// crawlingKey is the setting that says whether the scanner takes new work.
+// It is kept in the database so that a pause outlives a restart; while it is
+// absent the scanner crawls.
+const crawlingKey = "crawling.enabled"
+
 // status is a snapshot of the scanner's queues and counters. It is what the
 // log line prints and what the web page's status line is made from.
 type status struct {
-	Stored int64 `json:"stored"` // torrents in the database
+	Crawling bool  `json:"crawling"` // false while paused
+	Stored   int64 `json:"stored"`   // torrents in the database
 
 	NodeQueue      int `json:"node_queue"`
 	NodeQueueLimit int `json:"node_queue_limit"`
 	HashQueue      int `json:"hash_queue"`
 	HashQueueLimit int `json:"hash_queue_limit"`
 
-	Crawling    int   `json:"crawling"` // crawl queries waiting for a reply
-	CrawlLimit  int   `json:"crawl_limit"`
-	Lookups     int   `json:"lookups"` // peer lookups waiting for a reply
-	WorkersBusy int64 `json:"workers_busy"`
-	Workers     int   `json:"workers"`
+	CrawlQueries int   `json:"crawl_queries"` // crawl queries waiting for a reply
+	CrawlLimit   int   `json:"crawl_limit"`
+	Lookups      int   `json:"lookups"` // peer lookups waiting for a reply
+	WorkersBusy  int64 `json:"workers_busy"`
+	Workers      int   `json:"workers"`
 
 	// Counted from the start of the process.
 	PacketsSent    uint64 `json:"packets_sent"`
@@ -73,7 +81,7 @@ func run() error {
 		maxMetaSize  = flag.Int("max-meta-size", 10<<20, "largest torrent metadata accepted, in bytes")
 		dbPath       = flag.String("db", "dht-scanner.db", "SQLite database file the torrents are stored in")
 		keep         = flag.Duration("keep", 7*24*time.Hour, "how long a torrent is kept in the database; 0 keeps everything")
-		httpAddr     = flag.String("http", "127.0.0.1:8080", "TCP address of the web page and API; empty turns them off. The password comes from "+passwordEnv)
+		httpAddr     = flag.String("http", "127.0.0.1:8468", "TCP address of the web page and API; empty turns them off. The password comes from "+passwordEnv)
 		allowPrivate = flag.Bool("allow-private", false, "talk to private and loopback addresses (lab use)")
 		verbose      = flag.Bool("v", false, "log every failed metadata download to stderr")
 	)
@@ -126,6 +134,36 @@ func run() error {
 		return err
 	}
 
+	// The pause is read from the database before anything starts, so a
+	// scanner that was paused comes back paused.
+	if v, ok, err := db.Setting(ctx, crawlingKey); err != nil {
+		return err
+	} else if ok {
+		enabled, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("setting %s in %s is %q, want true or false", crawlingKey, *dbPath, v)
+		}
+		crawler.SetPaused(!enabled)
+	}
+	// setCrawling is what the web page's button calls. The database is
+	// written first: if that fails nothing changes, and what the page shows
+	// stays true after a restart.
+	var crawlingMu sync.Mutex
+	setCrawling := func(enabled bool) error {
+		crawlingMu.Lock()
+		defer crawlingMu.Unlock()
+		if err := db.SetSetting(crawlingKey, strconv.FormatBool(enabled)); err != nil {
+			return err
+		}
+		crawler.SetPaused(!enabled)
+		if enabled {
+			log.Print("crawling resumed")
+		} else {
+			log.Print("crawling paused: no new work is taken, work under way is finished")
+		}
+		return nil
+	}
+
 	snapshot := func() status {
 		s := &crawler.Stats
 		crawling, lookups := crawler.Pending()
@@ -135,12 +173,13 @@ func run() error {
 			log.Printf("counting stored torrents: %v", err)
 		}
 		return status{
+			Crawling:       !crawler.Paused(),
 			Stored:         stored,
 			NodeQueue:      crawler.NodeQueueLen(),
 			NodeQueueLimit: *nodeQueue,
 			HashQueue:      crawler.HashQueueLen(),
 			HashQueueLimit: *hashQueue,
-			Crawling:       crawling,
+			CrawlQueries:   crawling,
 			CrawlLimit:     *dhtCrawl,
 			Lookups:        lookups,
 			WorkersBusy:    busy.Load(),
@@ -160,10 +199,11 @@ func run() error {
 	var server *web.Server
 	if *httpAddr != "" {
 		server, err = web.New(web.Config{
-			Addr:     *httpAddr,
-			Password: os.Getenv(passwordEnv),
-			Store:    db,
-			Status:   func() any { return snapshot() },
+			Addr:        *httpAddr,
+			Password:    os.Getenv(passwordEnv),
+			Store:       db,
+			Status:      func() any { return snapshot() },
+			SetCrawling: setCrawling,
 		})
 		if err != nil {
 			return err
@@ -176,6 +216,9 @@ func run() error {
 		log.Printf("metadata downloads go through %s; DHT traffic is UDP and is not proxied", proxy.Addr)
 	}
 	log.Printf("torrents are stored in %s", *dbPath)
+	if crawler.Paused() {
+		log.Print("crawling is paused; resume it on the web page")
+	}
 
 	fetcher := &metadata.Fetcher{
 		Timeout: *fetchTimeout,
@@ -217,11 +260,10 @@ func run() error {
 	for range *workers {
 		wg.Go(func() {
 			for {
-				var cand dht.Candidate
-				select {
-				case <-ctx.Done():
+				// Next hands out nothing while the scanner is paused.
+				cand, ok := crawler.Next(ctx)
+				if !ok {
 					return
-				case cand = <-crawler.Candidates():
 				}
 				if db.Has(cand.InfoHash) {
 					continue
@@ -280,9 +322,13 @@ func run() error {
 				purge()
 			case <-report.C:
 				s := snapshot()
-				log.Printf("queues: nodes=%d/%d hashes=%d/%d | in flight: crawl=%d/%d lookups=%d workers=%d/%d | dht: sent=%d hashes=%d queued=%d lookups=%d | torrents: ok=%d failed=%d no_peers=%d | blocked=%d | stored=%d",
-					s.NodeQueue, s.NodeQueueLimit, s.HashQueue, s.HashQueueLimit,
-					s.Crawling, s.CrawlLimit, s.Lookups, s.WorkersBusy, s.Workers,
+				state := "on"
+				if !s.Crawling {
+					state = "paused"
+				}
+				log.Printf("crawling=%s | queues: nodes=%d/%d hashes=%d/%d | in flight: crawl=%d/%d lookups=%d workers=%d/%d | dht: sent=%d hashes=%d queued=%d lookups=%d | torrents: ok=%d failed=%d no_peers=%d | blocked=%d | stored=%d",
+					state, s.NodeQueue, s.NodeQueueLimit, s.HashQueue, s.HashQueueLimit,
+					s.CrawlQueries, s.CrawlLimit, s.Lookups, s.WorkersBusy, s.Workers,
 					s.PacketsSent, s.HashesSeen, s.HashesQueued, s.LookupsMade,
 					s.TorrentsOK, s.TorrentsFailed, s.NoPeers, s.Blocked, s.Stored)
 			}

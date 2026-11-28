@@ -42,13 +42,13 @@ Once the hash queue has filled, the workers set the pace of everything: the craw
 - **DHT traffic is UDP and leaves from the host's own address**, port 6881. Tor cannot carry UDP. To a network monitor the host looks like a BitTorrent client, which is worth knowing before running this on a work machine or with a hosting provider that forbids torrents.
 - **Connections to peers are TCP and go through Tor.** Peers see the address of a Tor exit. The Tor Project asks people not to run BitTorrent over Tor; the traffic here is metadata only and small, and `-workers` is the knob that keeps it so.
 - **Nothing is ever sent to a private, reserved or local address.** That covers `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, loopback, link-local (the cloud metadata address included), `100.64.0.0/10`, the documentation, benchmarking, multicast and reserved ranges, and every network the host is directly attached to. The check sits at the one place a UDP packet leaves the scanner, and peer addresses pass the same filter before a worker sees them. IPv6 is not used at all.
-- **The web page listens on localhost only**, port 8080, in plain HTTP. See [The web page](#the-web-page) before opening it to anything else.
+- **The web page listens on localhost only**, port 8468, in plain HTTP. See [The web page](#the-web-page) before opening it to anything else.
 
 ## Machine requirements
 
 - Linux with Docker and compose v2. The compose file uses host networking, which a DHT node needs.
 - Internet. The UDP port does not have to be reachable from outside: the scanner works behind NAT.
-- Ports 9050 and 8080 on localhost must be free. If the host already runs Tor on 9050, either change the port mapping of `dht-tor`, or delete that service and leave `-proxy` pointing at the Tor you have. The web page's port is the `-http` flag.
+- Ports 9050 and 8468 on localhost must be free. If the host already runs Tor on 9050, either change the port mapping of `dht-tor`, or delete that service and leave `-proxy` pointing at the Tor you have. If 8468 is taken, set `WEB_PORT` in `.env` to another port for the web page.
 - Disk for the database: through Tor about 24 thousand torrents a day at 2.6 KB each, so roughly 65 MB a day and under 500 MB for the week that is kept. These are estimates from a sample of 434 torrents, not a measured week.
 
 It is light. A few minutes after the start the scanner uses about 14 MB of RAM and Tor about 65 MB, 1 to 2% of a core each. The images are 27 MB and 53 MB. A run of several days has not been measured.
@@ -60,7 +60,7 @@ cp .env.example .env
 chmod 600 .env
 ```
 
-Put the password of the web page into `WEB_PASSWORD` in `.env`. Compose refuses to do anything without it, and the scanner refuses to start with an empty one.
+Put the password of the web page into `WEB_PASSWORD` in `.env`. Compose refuses to do anything without it, and the scanner refuses to start with an empty one. `WEB_PORT` in the same file moves the page to another port.
 
 ## Running
 
@@ -69,14 +69,15 @@ docker compose up -d --build
 docker logs -f dht-crawler
 ```
 
-Then open <http://127.0.0.1:8080> and log in. The first torrents come 20 to 40 seconds after the start, once Tor has connected.
+Then open <http://127.0.0.1:8468> and log in. The first torrents come 20 to 40 seconds after the start, once Tor has connected.
 
 The log has a line of statistics every 10 seconds:
 
 ```
-queues: nodes=1024/1024 hashes=1032/1024 | in flight: crawl=0/16 lookups=0 workers=100/100 | dht: sent=1171 hashes=1829 queued=1723 lookups=691 | torrents: ok=37 failed=127 no_peers=427 | blocked=0 | stored=37
+crawling=on | queues: nodes=1024/1024 hashes=1032/1024 | in flight: crawl=0/16 lookups=0 workers=100/100 | dht: sent=1171 hashes=1829 queued=1723 lookups=691 | torrents: ok=37 failed=127 no_peers=427 | blocked=0 | stored=37
 ```
 
+- `crawling`: `on`, or `paused` after the button on the web page.
 - `queues`: the two queues against their thresholds.
 - `in flight`: crawl queries waiting for a reply, peer lookups waiting for a reply, and busy workers.
 - `dht`: UDP packets sent, hashes received, hashes that were new and queued, peer lookups made. These and the next two groups count from the start of the process.
@@ -90,8 +91,10 @@ In a 34-minute run through Tor the scanner found 579 torrents, about 17 a minute
 
 One page: the latest torrents, newest on top. It opens with the latest hundred. Each shows when it was found, its name, total size, number of files, info hash and its first five files; a link under it loads the rest. Every three seconds the page asks for what was found since and puts it on top. A line at the top shows how many torrents are stored and how busy the scanner is. There is no search.
 
+- **Pause crawling / Resume crawling.** The button next to the status line stops the scanner taking new work: it visits no further DHT nodes, and the workers take no further hashes. Work already under way is finished, which for a worker in the middle of a torrent's peers can take a few minutes. Both queues stay as they are, and resuming continues from them. While paused the scanner still answers the queries other DHT nodes send it, and the database and this page work as usual. The switch is kept in the database, so a scanner that was paused comes back paused after a restart.
+
 - **Password.** The page and the API need a session, which the login form opens with `WEB_PASSWORD`. A session lasts seven days and lives in the scanner's memory, so a restart logs everyone out. Five wrong passwords from one address within a minute and that address has to wait.
-- **Plain HTTP, localhost only.** There is no TLS in the scanner. To use the page from another machine, open an SSH tunnel (`ssh -L 8080:127.0.0.1:8080 host`) or put a reverse proxy with TLS in front. Changing `-http` to a public address without one sends the password and the session cookie in clear text.
+- **Plain HTTP, localhost only.** There is no TLS in the scanner. To use the page from another machine, open an SSH tunnel (`ssh -L 8468:127.0.0.1:8468 host`) or put a reverse proxy with TLS in front. Changing `-http` to a public address without one sends the password and the session cookie in clear text.
 - **Names are untrusted text.** Torrent and file names are written by strangers. The page puts them into the document as text only, and a Content-Security-Policy forbids inline scripts and anything from another origin.
 
 ### API
@@ -104,7 +107,9 @@ The same session cookie opens the API. Everything is `GET` and returns JSON.
 | `/api/torrents?before=ID` | torrents older than `ID`, newest first |
 | `/api/torrents?after=ID` | torrents found after `ID`, oldest first: ask again with the last `id` you got to follow the list |
 | `/api/torrents/INFOHASH` | one torrent with all of its files |
-| `/api/stats` | the scanner's queues and counters |
+| `/api/stats` | the scanner's queues and counters; `crawling` is `false` while paused |
+
+One request changes something: `POST /api/crawling` with the JSON body `{"enabled": false}` pauses the scanner and `{"enabled": true}` resumes it. The body has to be sent as `application/json`.
 
 ```json
 {"id":37,"infohash":"0123456789abcdef0123456789abcdef01234567","found_at":"2026-11-28T20:28:30Z","name":"Example","total_size":1048586,"file_count":2,"files":[{"path":"docs/readme.txt","size":10},{"path":"setup.exe","size":1048576}]}
@@ -113,13 +118,14 @@ The same session cookie opens the API. Everything is `GET` and returns JSON.
 In a listing `files` holds the first five files; `file_count` and `total_size` always cover all of them. `id` grows with every torrent stored and is never reused.
 
 ```sh
-curl -s -c cookies.txt --data-urlencode "password=$WEB_PASSWORD" http://127.0.0.1:8080/login
-curl -s -b cookies.txt 'http://127.0.0.1:8080/api/torrents?limit=5'
+curl -s -c cookies.txt --data-urlencode "password=$WEB_PASSWORD" http://127.0.0.1:8468/login
+curl -s -b cookies.txt 'http://127.0.0.1:8468/api/torrents?limit=5'
+curl -s -b cookies.txt -H 'Content-Type: application/json' -d '{"enabled":false}' http://127.0.0.1:8468/api/crawling
 ```
 
 ## Where the data lives
 
-One Docker volume, **`dht-scanner-data`**, holds a SQLite database with a single table:
+One Docker volume, **`dht-scanner-data`**, holds a SQLite database with two tables. `torrent` has a row per torrent:
 
 | Column | What |
 |---|---|
@@ -129,6 +135,8 @@ One Docker volume, **`dht-scanner-data`**, holds a SQLite database with a single
 | `data` | the torrent's name and its files (path and size), as one protobuf message |
 
 The message is described in [store/torrent.proto](store/torrent.proto); on a sample of 434 torrents it is a quarter smaller than the same data in JSON. The price is that `sqlite3` alone cannot show a torrent's name or files: read them through the API, or decode `data` with the `.proto`.
+
+`setting` holds the scanner's own switches as `key` and `value`. There is one: `crawling.enabled`, `true` or `false`, written by the pause button; while the row is absent the scanner crawls.
 
 - **A torrent is kept for a week** (`-keep`), then deleted. If it is found again later, it is stored as a new find.
 - **The peer that served a torrent is not stored**, nor is anything else about who has it.
@@ -146,7 +154,7 @@ The flags go into `command` in [docker-compose.yml](docker-compose.yml). Besides
 | `-proxy` | none | SOCKS5 proxy for the connections to peers, e.g. `socks5://127.0.0.1:9050`; `socks5://user:password@host:port` is accepted too |
 | `-db` | `dht-scanner.db` | the database file |
 | `-keep` | `168h` | how long a torrent stays in the database; `0` keeps everything |
-| `-http` | `127.0.0.1:8080` | address of the web page and the API; empty turns them off |
+| `-http` | `127.0.0.1:8468` | address of the web page and the API; empty turns them off |
 | `-rate` | 500 | upper limit on nodes visited per second; in practice `-dht-crawl` and the hash queue bind first |
 | `-max-meta-size` | 10485760 | largest metadata accepted, in bytes |
 | `-v` | off | log every failed metadata download with its reason |
@@ -174,6 +182,7 @@ Without `-proxy` the scanner connects to peers from the host's own address, with
 | Change a setting | edit `command` in `docker-compose.yml`, then `docker compose up -d` |
 | Change the password | edit `.env`, then `docker compose up -d` |
 | Update the code | `docker compose up -d --build` |
+| Pause and resume crawling | the button on the web page, or `POST /api/crawling` |
 | Stop | `docker compose down` |
 | Delete the collected torrents | `docker compose down && docker volume rm dht-scanner-data` |
 
@@ -199,8 +208,8 @@ WEB_PASSWORD=test go run . -proxy socks5://127.0.0.1:9050     # through a Tor th
 |---|---|
 | `dht` | the crawler: the UDP socket, the two queues, the crawl loop, peer lookups, the replies to other nodes' queries, the address filter |
 | `metadata` | fetching an info dictionary from a peer (BEP 9 and 10), reading the name and the file list out of it, the SOCKS5 client |
-| `store` | the SQLite database of torrents and the protobuf message a torrent is stored as |
-| `web` | the login, the API and the page with its script and style sheet |
+| `store` | the SQLite database: the torrents, the protobuf message a torrent is stored as, and the settings |
+| `web` | the login, the API, the pause switch and the page with its script and style sheet |
 | `bencode` | the encoding both protocols use, with limits against hostile input |
 | `dedup` | the bounded "have I seen this" set behind the two memories of the crawler |
 | main | the flags, the workers, the weekly clean-up and the statistics |

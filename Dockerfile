@@ -21,5 +21,5 @@ COPY --from=build /dht-scanner /dht-scanner
 # The scanner needs no privileges of its own. /data is created owned by its
 # user: a new empty Docker volume mounted there takes over that ownership.
 COPY --from=build --chown=nonroot:nonroot /data /data
-EXPOSE 6881/udp 8080/tcp
+EXPOSE 6881/udp 8468/tcp
 ENTRYPOINT ["/dht-scanner"]

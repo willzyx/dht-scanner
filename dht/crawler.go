@@ -131,6 +131,7 @@ type Crawler struct {
 	seen    *dedup.Set[netip.AddrPort]
 	queued  *dedup.Set[ID] // hashes recently put on the hash queue
 	pending pendingQueries
+	pause   *pause
 	sent    atomic.Uint64  // nodes taken from the node queue
 	local   []netip.Prefix // networks this host is attached to
 }
@@ -180,6 +181,7 @@ func New(cfg Config) (*Crawler, error) {
 		hashes: make(chan Candidate, cfg.HashQueue*hashCeiling),
 		seen:   dedup.New[netip.AddrPort](seenNodes),
 		queued: dedup.New[ID](queuedHashes),
+		pause:  newPause(),
 		local:  localNetworks(),
 	}
 	if _, err := rand.Read(c.id[:]); err != nil {
@@ -199,9 +201,41 @@ func (c *Crawler) LocalAddr() *net.UDPAddr { return c.conn.LocalAddr().(*net.UDP
 // ID returns the crawler's own node ID.
 func (c *Crawler) ID() ID { return c.id }
 
-// Candidates is the hash queue. The crawl pauses while it holds HashQueue
-// candidates or more, so the consumer sets the pace of the whole crawler.
-func (c *Crawler) Candidates() <-chan Candidate { return c.hashes }
+// Next takes the next candidate off the hash queue, waiting for one if the
+// queue is empty. The crawl stops visiting nodes while the queue holds
+// HashQueue candidates or more, so the callers of Next set the pace of the
+// whole crawler. While the crawler is paused Next hands out nothing; it
+// returns false only when ctx is done.
+func (c *Crawler) Next(ctx context.Context) (Candidate, bool) {
+	for {
+		paused, running, stopped := c.pause.state()
+		if paused {
+			select {
+			case <-ctx.Done():
+				return Candidate{}, false
+			case <-running:
+			}
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return Candidate{}, false
+		case <-stopped:
+			// Paused while waiting: go back to waiting for the resume.
+		case cand := <-c.hashes:
+			return cand, true
+		}
+	}
+}
+
+// SetPaused stops or resumes the taking of new work. While paused the crawler
+// visits no further nodes and Next hands out no candidates; what is already
+// under way is finished, both queues are kept as they are, and queries from
+// other nodes are still answered. Resuming continues where it stopped.
+func (c *Crawler) SetPaused(paused bool) { c.pause.set(paused) }
+
+// Paused reports whether the crawler is paused.
+func (c *Crawler) Paused() bool { return c.pause.isPaused() }
 
 // NodeQueueLen returns the number of nodes waiting to be visited.
 func (c *Crawler) NodeQueueLen() int { return len(c.nodes) }
@@ -246,10 +280,10 @@ func (c *Crawler) Peers(ctx context.Context, cand Candidate) ([]netip.AddrPort, 
 }
 
 // sampleBudget returns how many more nodes may be visited right now: none
-// while the hash queue is at its threshold, otherwise whatever is left of
-// MaxCrawl.
+// while the crawler is paused or the hash queue is at its threshold, otherwise
+// whatever is left of MaxCrawl.
 func (c *Crawler) sampleBudget() int {
-	if len(c.hashes) >= c.cfg.HashQueue {
+	if c.Paused() || len(c.hashes) >= c.cfg.HashQueue {
 		return 0
 	}
 	samples, _ := c.pending.count()
@@ -314,9 +348,12 @@ func (c *Crawler) sendLoop(ctx context.Context) {
 	}
 }
 
-// bootstrapLoop seeds the crawl and re-seeds it whenever it runs dry.
+// bootstrapLoop seeds the crawl and re-seeds it whenever it runs dry. A
+// crawler that starts paused is seeded by the first check after it resumes.
 func (c *Crawler) bootstrapLoop(ctx context.Context) {
-	c.bootstrap(ctx)
+	if c.sampleBudget() > 0 {
+		c.bootstrap(ctx)
+	}
 	tick := time.NewTicker(bootstrapEvery)
 	defer tick.Stop()
 	var lastSent uint64

@@ -7,29 +7,43 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"strings"
 )
 
 // Proxy is a SOCKS5 proxy (RFC 1928) that metadata connections go through,
 // for example a local Tor client.
 type Proxy struct {
-	Addr string // host:port
+	// Addr is where the proxy listens: host:port, or the path of a Unix
+	// socket if Unix is set.
+	Addr string
+	Unix bool
 	User string // optional username/password authentication (RFC 1929)
 	Pass string
 }
 
-// ParseProxy parses a URL of the form socks5://[user:pass@]host:port.
+// ParseProxy parses a URL of the form socks5://[user:pass@]host:port, or
+// unix:///path/to/socket for a proxy that listens on a Unix socket.
 func ParseProxy(s string) (*Proxy, error) {
 	u, err := url.Parse(s)
 	if err != nil {
 		return nil, fmt.Errorf("proxy: %w", err)
 	}
-	if u.Scheme != "socks5" && u.Scheme != "socks5h" {
-		return nil, fmt.Errorf("proxy: unsupported scheme %q, want socks5://host:port", u.Scheme)
+	var p *Proxy
+	switch u.Scheme {
+	case "socks5", "socks5h":
+		if u.Hostname() == "" || u.Port() == "" {
+			return nil, fmt.Errorf("proxy: %q needs both host and port", s)
+		}
+		p = &Proxy{Addr: net.JoinHostPort(u.Hostname(), u.Port())}
+	case "unix":
+		// unix://run/tor/socks, with a slash too few, would make "run" a host.
+		if u.Host != "" || !strings.HasPrefix(u.Path, "/") {
+			return nil, fmt.Errorf("proxy: %q needs an absolute path, as in unix:///run/tor/socks", s)
+		}
+		p = &Proxy{Addr: u.Path, Unix: true}
+	default:
+		return nil, fmt.Errorf("proxy: unsupported scheme %q, want socks5://host:port or unix:///path/to/socket", u.Scheme)
 	}
-	if u.Hostname() == "" || u.Port() == "" {
-		return nil, fmt.Errorf("proxy: %q needs both host and port", s)
-	}
-	p := &Proxy{Addr: net.JoinHostPort(u.Hostname(), u.Port())}
 	if u.User != nil {
 		p.User = u.User.Username()
 		p.Pass, _ = u.User.Password()

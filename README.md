@@ -9,9 +9,9 @@ The scanner paces itself. It asks the DHT for new torrents only as fast as it ca
 `docker compose up -d` starts two containers:
 
 - **`dht-crawler`**: the scanner, its database and its web page.
-- **`dht-tor`**: a Tor client. Its SOCKS port is published on `127.0.0.1:9050` of the host, and the scanner connects to peers through it.
+- **`dht-tor`**: a Tor client, through which the scanner connects to peers. It opens no port: it listens on a Unix socket in a volume the two containers share, so nothing else on the host or the network can use it.
 
-Both run as an unprivileged user with every capability dropped, on a read-only file system with one volume each to write to, and with a ceiling of 256 MB of memory.
+Both run as an unprivileged user with every capability dropped, on a read-only file system with volumes for what they have to write, and with a ceiling of 256 MB of memory.
 
 A torrent goes through four steps.
 
@@ -51,7 +51,7 @@ Once the hash queue has filled, the workers set the pace of everything: the craw
 
 - Linux with Docker and compose v2. The compose file uses host networking, which a DHT node needs.
 - Internet. The UDP port does not have to be reachable from outside: the scanner works behind NAT.
-- Ports 9050 and 8468 on localhost must be free. If the host already runs Tor on 9050, either change the port mapping of `dht-tor`, or delete that service and leave `-proxy` pointing at the Tor you have. If 8468 is taken, set `WEB_PORT` in `.env` to another port for the web page.
+- Port 8468 on localhost must be free, and UDP port 6881. If 8468 is taken, set `WEB_PORT` in `.env` to another port for the web page. Tor takes no port; to use a Tor the host already runs, delete the `tor` service and point `-proxy` at it, e.g. `socks5://127.0.0.1:9050`.
 - Disk for the database: through Tor about 24 thousand torrents a day at 2.6 KB each, so roughly 65 MB a day and under 500 MB for the week that is kept. These are estimates from a sample of 434 torrents, not a measured week.
 
 It is light. A few minutes after the start the scanner uses about 14 MB of RAM and Tor about 65 MB, 1 to 2% of a core each. The images are 27 MB and 53 MB. Nothing in the scanner grows with the time it runs: its queues and its memories of what it has seen have a fixed size. A run of several days has not been measured all the same.
@@ -165,9 +165,9 @@ The limit on values is what keeps memory in check: decoded, two bytes of metadat
 
 A refused torrent is not stored, so it is fetched and refused again when its hash comes round, like any other failure. Torrents stored before the 150-file limit keep all their files until they expire.
 
-A second volume, **`dht-scanner-tor`**, holds Tor's own state: the guards it has chosen and its copy of the network directory, about 8 MB. Nothing in it comes from the scanner, and Tor builds it anew if it is deleted.
+A second volume, **`dht-scanner-tor`**, holds Tor's own state: the guards it has chosen and its copy of the network directory, about 8 MB. Nothing in it comes from the scanner, and Tor builds it anew if it is deleted. A third, **`dht-scanner-tor-socket`**, holds nothing but the socket the scanner reaches Tor through.
 
-The file systems of both containers are read-only; each can write only to its volume. The password lives in `.env`, and compose passes it to the container as an environment variable, which `docker inspect` can show: access to Docker on the host equals access to the page.
+The file systems of both containers are read-only; they can write only to these volumes, and the scanner only to the first. The password lives in `.env`, and compose passes it to the container as an environment variable, which `docker inspect` can show: access to Docker on the host equals access to the page.
 
 ## Settings
 
@@ -176,7 +176,7 @@ The flags go into `command` in [docker-compose.yml](docker-compose.yml). Besides
 | Flag | Default | Meaning |
 |---|---|---|
 | `-addr` | `:6881` | UDP address to listen on |
-| `-proxy` | none | SOCKS5 proxy for the connections to peers, e.g. `socks5://127.0.0.1:9050`; `socks5://user:password@host:port` is accepted too |
+| `-proxy` | none | SOCKS5 proxy for the connections to peers: `socks5://127.0.0.1:9050`, with `user:password@` before the host if it wants them, or `unix:///run/tor/socks` for one that listens on a Unix socket |
 | `-db` | `dht-scanner.db` | the database file |
 | `-keep` | `168h` | how long a torrent stays in the database; `0` keeps everything |
 | `-http` | `127.0.0.1:8468` | address of the web page and the API; empty turns them off |

@@ -77,7 +77,7 @@ func run() error {
 		dhtCrawl     = flag.Int("dht-crawl", 16, "DHT nodes visited at once (crawl queries waiting for a reply)")
 		dhtTimeout   = flag.Duration("dht-timeout", 5*time.Second, "how long to wait for a DHT node's reply")
 		fetchTimeout = flag.Duration("fetch-timeout", 30*time.Second, "time limit for downloading metadata from one peer, connecting included")
-		proxyURL     = flag.String("proxy", "", "SOCKS5 proxy for metadata downloads, e.g. socks5://127.0.0.1:9050 for Tor")
+		proxyURL     = flag.String("proxy", "", "SOCKS5 proxy for metadata downloads, e.g. socks5://127.0.0.1:9050 for Tor, or unix:///run/tor/socks for one on a Unix socket")
 		maxMetaSize  = flag.Int("max-meta-size", 1<<20, "largest torrent metadata accepted, in bytes; a torrent with more is not downloaded")
 		dbPath       = flag.String("db", "dht-scanner.db", "SQLite database file the torrents are stored in")
 		keep         = flag.Duration("keep", 7*24*time.Hour, "how long a torrent is kept in the database; 0 keeps everything")

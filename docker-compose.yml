@@ -50,11 +50,13 @@ services:
     #   -keep 168h         how long a torrent stays in the database
     command:
       - -addr=:6881
-      - -proxy=socks5://127.0.0.1:9050
+      - -proxy=unix:///run/tor/socks
       - -db=/data/dht-scanner.db
       - -http=127.0.0.1:${WEB_PORT:-8468}
     volumes:
       - data:/data
+      # Tor's SOCKS socket, see the tor service.
+      - tor-socket:/run/tor:ro
     # The scanner writes to its volume and nowhere else. SQLite may want a
     # temporary file now and then, hence /tmp in memory.
     read_only: true
@@ -75,17 +77,17 @@ services:
     image: dht-scanner-tor
     container_name: dht-tor
     restart: unless-stopped
-    # Reachable from the host only, where the crawler runs.
-    ports:
-      - "127.0.0.1:9050:9050"
+    # Tor publishes no port. It listens on a Unix socket in a volume that the
+    # crawler mounts too, so the crawler is the only thing that can use it.
     # Tor keeps its state in the home directory of its user: the guards it
     # has chosen and the network directory it has downloaded, about 8 MB.
     # In a volume they outlive the container, so a new one starts in seconds
     # and keeps the same guards, as Tor means it to.
     volumes:
       - tor:/var/lib/tor
+      - tor-socket:/run/tor
     # The same confinement as the crawler. Tor runs as its own user, writes
-    # to its volume only and uses about 65 MB.
+    # to its two volumes only and uses about 65 MB.
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -97,3 +99,5 @@ volumes:
     name: dht-scanner-data
   tor:
     name: dht-scanner-tor
+  tor-socket:
+    name: dht-scanner-tor-socket

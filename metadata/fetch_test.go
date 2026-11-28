@@ -13,6 +13,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -398,7 +399,13 @@ type fakeSOCKS struct {
 
 func (p *fakeSOCKS) start(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	return p.listen(t, "tcp4", "127.0.0.1:0")
+}
+
+// listen starts the proxy on the given address and returns where it listens.
+func (p *fakeSOCKS) listen(t *testing.T, network, addr string) string {
+	t.Helper()
+	ln, err := net.Listen(network, addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -481,6 +488,25 @@ func TestFetchThroughProxy(t *testing.T) {
 	}
 }
 
+func TestFetchThroughProxyOnUnixSocket(t *testing.T) {
+	meta := testInfo()
+	peer := fakePeer{meta: meta}.start(t)
+	socket := (&fakeSOCKS{}).listen(t, "unix", filepath.Join(t.TempDir(), "socks"))
+
+	f := newFetcher(1 << 20)
+	var err error
+	if f.Proxy, err = ParseProxy("unix://" + socket); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.Fetch(context.Background(), sha1.Sum(meta), peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, meta) {
+		t.Error("metadata fetched through the proxy differs from what the peer served")
+	}
+}
+
 func TestFetchThroughProxyWithAuth(t *testing.T) {
 	meta := testInfo()
 	peer := fakePeer{meta: meta}.start(t)
@@ -519,7 +545,14 @@ func TestParseProxy(t *testing.T) {
 	if err != nil || p.Addr != "tor:9050" || p.User != "u" || p.Pass != "pw" {
 		t.Errorf("got %+v, %v", p, err)
 	}
-	for _, bad := range []string{"http://127.0.0.1:8080", "127.0.0.1:9050", "socks5://127.0.0.1", "socks5://:9050"} {
+	p, err = ParseProxy("unix:///run/tor/socks")
+	if err != nil || p.Addr != "/run/tor/socks" || !p.Unix {
+		t.Errorf("got %+v, %v", p, err)
+	}
+	for _, bad := range []string{
+		"http://127.0.0.1:8080", "127.0.0.1:9050", "socks5://127.0.0.1", "socks5://:9050",
+		"unix://run/tor/socks", "unix:", "unix:relative/path",
+	} {
 		if _, err := ParseProxy(bad); err == nil {
 			t.Errorf("ParseProxy(%q) succeeded, want error", bad)
 		}

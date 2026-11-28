@@ -64,6 +64,9 @@ func (f *Fetcher) Fetch(ctx context.Context, infoHash [20]byte, peer netip.AddrP
 	network, addr := "tcp4", peer.String()
 	if f.Proxy != nil {
 		network, addr = "tcp", f.Proxy.Addr
+		if f.Proxy.Unix {
+			network = "unix"
+		}
 	}
 	d := net.Dialer{Deadline: connectBy}
 	conn, err := d.DialContext(ctx, network, addr)

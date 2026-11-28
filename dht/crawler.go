@@ -38,8 +38,19 @@ var DefaultBootstrap = []string{
 }
 
 const (
-	seenNodes    = 500_000 // per generation, see dedup.Set
-	queuedHashes = 50_000  // per generation; a failed hash is retried after that
+	// The crawler's two memories are rings of filters, see dedup.Set. Each
+	// forgets a quarter of what it holds whenever its current filter fills
+	// up or its period ends, whichever comes first.
+	memoryGenerations = 4
+	// Visited nodes are forgotten after 6 to 8 hours: a node's sample of
+	// hashes is refreshed at least every 6 hours (BEP 51), so by then it is
+	// worth another visit.
+	seenPerGeneration = 250_000
+	seenPeriod        = 2 * time.Hour
+	// Queued hashes are forgotten after an hour and a half to two. That is
+	// when a hash whose download failed gets another try.
+	queuedPerGeneration = 25_000
+	queuedPeriod        = 30 * time.Minute
 	// maxPeersPerLookup bounds the peers kept from one get_peers reply.
 	maxPeersPerLookup = 8
 	// Honest replies carry 8 nodes. Capping what we accept limits how many
@@ -179,8 +190,8 @@ func New(cfg Config) (*Crawler, error) {
 		// under its threshold, so this capacity is never exceeded.
 		nodes:  make(chan Node, cfg.NodeQueue+maxNodesPerReply),
 		hashes: make(chan Candidate, cfg.HashQueue*hashCeiling),
-		seen:   dedup.New[netip.AddrPort](seenNodes),
-		queued: dedup.New[ID](queuedHashes),
+		seen:   dedup.New[netip.AddrPort](memoryGenerations, seenPerGeneration, seenPeriod),
+		queued: dedup.New[ID](memoryGenerations, queuedPerGeneration, queuedPeriod),
 		pause:  newPause(),
 		local:  localNetworks(),
 	}

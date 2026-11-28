@@ -51,7 +51,7 @@ Once the hash queue has filled, the workers set the pace of everything: the craw
 - Ports 9050 and 8468 on localhost must be free. If the host already runs Tor on 9050, either change the port mapping of `dht-tor`, or delete that service and leave `-proxy` pointing at the Tor you have. If 8468 is taken, set `WEB_PORT` in `.env` to another port for the web page.
 - Disk for the database: through Tor about 24 thousand torrents a day at 2.6 KB each, so roughly 65 MB a day and under 500 MB for the week that is kept. These are estimates from a sample of 434 torrents, not a measured week.
 
-It is light. A few minutes after the start the scanner uses about 14 MB of RAM and Tor about 65 MB, 1 to 2% of a core each. The images are 27 MB and 53 MB. A run of several days has not been measured.
+It is light. A few minutes after the start the scanner uses about 14 MB of RAM and Tor about 65 MB, 1 to 2% of a core each. The images are 27 MB and 53 MB. Nothing in the scanner grows with the time it runs: its queues and its memories of what it has seen have a fixed size. A run of several days has not been measured all the same.
 
 ## Setup
 
@@ -167,11 +167,13 @@ Without `-proxy` the scanner connects to peers from the host's own address, with
 | Remembered | Where | So that | For how long |
 |---|---|---|---|
 | Stored torrents | the database | a torrent is fetched and listed once | a week (`-keep`) |
-| Addresses of nodes taken into the node queue | memory | a node is not visited again | the last 0.5 to 1 million |
-| Hashes put on the hash queue | memory | a hash listed by many nodes is queued once | the last 50 to 100 thousand |
+| Addresses of nodes taken into the node queue | memory, 2 MB | a node is not visited again too soon | 6 to 8 hours |
+| Hashes put on the hash queue | memory, 0.2 MB | a hash listed by many nodes is queued once | an hour and a half to two |
 
 - **A restart keeps the torrents.** What is in the database is not fetched again; only the crawl itself starts over.
-- **A hash that failed is tried again** once it has dropped out of the third memory, which through Tor takes an hour or two. That is right for a peer that was offline, and a waste for a torrent that can never be reached.
+- **A hash that failed is tried again** once it has dropped out of the third memory, an hour and a half to two after it was first queued. That is right for a peer that was offline, and a waste for a torrent that can never be reached.
+- **A node is visited again after 6 to 8 hours.** A node refreshes the sample of hashes it hands out at least every 6 hours, so by then it has something new.
+- **The two memories are approximate.** Each is a ring of four Bloom filters: the ring turns every 2 hours for nodes and every 30 minutes for hashes, or sooner if a filter fills up (250 and 25 thousand keys), and each turn wipes the oldest filter. The time counts from when a key was first seen. About one new key in five hundred is mistaken for a known one and skipped until the ring has turned past it; a known key is never mistaken for a new one. In return the memories take 2.2 MB and never grow.
 
 ## Maintenance
 
@@ -211,7 +213,7 @@ WEB_PASSWORD=test go run . -proxy socks5://127.0.0.1:9050     # through a Tor th
 | `store` | the SQLite database: the torrents, the protobuf message a torrent is stored as, and the settings |
 | `web` | the login, the API, the pause switch and the page with its script and style sheet |
 | `bencode` | the encoding both protocols use, with limits against hostile input |
-| `dedup` | the bounded "have I seen this" set behind the two memories of the crawler |
+| `dedup` | the "have I seen this" set behind the two memories of the crawler: a ring of Bloom filters that forgets by time and by fill |
 | main | the flags, the workers, the weekly clean-up and the statistics |
 
 Two dependencies outside the standard library: `modernc.org/sqlite`, a SQLite that needs no C compiler, and `google.golang.org/protobuf`. Only IPv4 is spoken. v1, v2 and hybrid torrents are all read.

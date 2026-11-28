@@ -78,8 +78,22 @@ services:
     # Reachable from the host only, where the crawler runs.
     ports:
       - "127.0.0.1:9050:9050"
+    # Tor keeps its state in the home directory of its user: the guards it
+    # has chosen and the network directory it has downloaded, about 8 MB.
+    # In a volume they outlive the container, so a new one starts in seconds
+    # and keeps the same guards, as Tor means it to.
+    volumes:
+      - tor:/var/lib/tor
+    # The same confinement as the crawler. Tor runs as its own user, writes
+    # to its volume only and uses about 65 MB.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
     logging: *logging
 
 volumes:
   data:
     name: dht-scanner-data
+  tor:
+    name: dht-scanner-tor

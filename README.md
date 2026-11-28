@@ -11,6 +11,8 @@ The scanner paces itself. It asks the DHT for new torrents only as fast as it ca
 - **`dht-crawler`**: the scanner, its database and its web page.
 - **`dht-tor`**: a Tor client. Its SOCKS port is published on `127.0.0.1:9050` of the host, and the scanner connects to peers through it.
 
+Both run as an unprivileged user with every capability dropped, on a read-only file system with one volume each to write to, and with a ceiling of 256 MB of memory.
+
 A torrent goes through four steps.
 
 1. **Entering the network.** At start the scanner asks four well-known DHT routers for the addresses of some nodes. This happens once.
@@ -163,7 +165,9 @@ The limit on values is what keeps memory in check: decoded, two bytes of metadat
 
 A refused torrent is not stored, so it is fetched and refused again when its hash comes round, like any other failure. Torrents stored before the 150-file limit keep all their files until they expire.
 
-The scanner container's file system is read-only; it can write only to this volume. The password lives in `.env`, and compose passes it to the container as an environment variable, which `docker inspect` can show: access to Docker on the host equals access to the page.
+A second volume, **`dht-scanner-tor`**, holds Tor's own state: the guards it has chosen and its copy of the network directory, about 8 MB. Nothing in it comes from the scanner, and Tor builds it anew if it is deleted.
+
+The file systems of both containers are read-only; each can write only to its volume. The password lives in `.env`, and compose passes it to the container as an environment variable, which `docker inspect` can show: access to Docker on the host equals access to the page.
 
 ## Settings
 
@@ -205,11 +209,14 @@ Without `-proxy` the scanner connects to peers from the host's own address, with
 | Change a setting | edit `command` in `docker-compose.yml`, then `docker compose up -d` |
 | Change the password | edit `.env`, then `docker compose up -d` |
 | Update the code | `docker compose up -d --build` |
+| Update Tor and the base images | `docker compose build --pull --no-cache && docker compose up -d` |
 | Pause and resume crawling | the button on the web page, or `POST /api/crawling` |
 | Stop | `docker compose down` |
 | Delete the collected torrents | `docker compose down && docker volume rm dht-scanner-data` |
 
 Stopping and updating keep the database. Every restart of the scanner ends the open sessions of the web page.
+
+Updating the code does not update Tor. The images are built from `alpine:3`, `golang:1.26` and Google's distroless base, whatever those tags point to on the day, and Docker then keeps the layers it has: an ordinary `--build` installs the same Tor again from its cache. The command in the table fetches the bases afresh and installs the current Tor. Tor is the part that talks to strangers all day, so run it now and then.
 
 Tor's own log repeats a warning that an application "is giving Tor only an IP address". It is harmless here: the scanner connects to peers by address and resolves no names through Tor.
 

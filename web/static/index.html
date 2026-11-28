@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>dht-scanner</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>dht-scanner</h1>
+    <p id="status" class="status">Loading...</p>
+    <form method="post" action="/logout">
+      <button type="submit" class="quiet">Log out</button>
+    </form>
+  </header>
+  <main>
+    <p id="notice" class="notice" hidden></p>
+    <p id="empty" class="empty" hidden>No torrents yet. They appear here as the scanner finds them.</p>
+    <ul id="torrents" class="torrents"></ul>
+    <button id="older" type="button" hidden>Show older</button>
+  </main>
+</body>
+</html>

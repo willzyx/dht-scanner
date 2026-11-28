@@ -1,14 +1,13 @@
-// Command dht-scanner crawls the BitTorrent Mainline DHT and prints the file
-// list of every torrent it discovers as JSON Lines on stdout.
+// Command dht-scanner crawls the BitTorrent Mainline DHT, stores the name and
+// the file list of every torrent it discovers in a SQLite database and shows
+// the latest finds on a web page.
 package main
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"flag"
 	"log"
-	"net/netip"
 	"os"
 	"os/signal"
 	"sync"
@@ -16,36 +15,43 @@ import (
 	"syscall"
 	"time"
 
-	"dht-scanner/dedup"
 	"dht-scanner/dht"
 	"dht-scanner/metadata"
+	"dht-scanner/store"
+	"dht-scanner/web"
 )
 
-type torrentEvent struct {
-	Type      string          `json:"type"`
-	TS        string          `json:"ts"`
-	InfoHash  string          `json:"infohash"`
-	Name      string          `json:"name"`
-	TotalSize int64           `json:"total_size"`
-	Files     []metadata.File `json:"files"`
-	Peer      string          `json:"peer"`
-}
+// passwordEnv names the environment variable holding the web page's password.
+const passwordEnv = "WEB_PASSWORD"
 
-type nodeEvent struct {
-	Type string `json:"type"`
-	TS   string `json:"ts"`
-	ID   string `json:"id"`
-	Addr string `json:"addr"`
-}
+// status is a snapshot of the scanner's queues and counters. It is what the
+// log line prints and what the web page's status line is made from.
+type status struct {
+	Stored int64 `json:"stored"` // torrents in the database
 
-type seenEvent struct {
-	Type     string `json:"type"`
-	TS       string `json:"ts"`
-	InfoHash string `json:"infohash"`
-	From     string `json:"from"`
-}
+	NodeQueue      int `json:"node_queue"`
+	NodeQueueLimit int `json:"node_queue_limit"`
+	HashQueue      int `json:"hash_queue"`
+	HashQueueLimit int `json:"hash_queue_limit"`
 
-func now() string { return time.Now().UTC().Format(time.RFC3339) }
+	Crawling    int   `json:"crawling"` // crawl queries waiting for a reply
+	CrawlLimit  int   `json:"crawl_limit"`
+	Lookups     int   `json:"lookups"` // peer lookups waiting for a reply
+	WorkersBusy int64 `json:"workers_busy"`
+	Workers     int   `json:"workers"`
+
+	// Counted from the start of the process.
+	PacketsSent    uint64 `json:"packets_sent"`
+	HashesSeen     uint64 `json:"hashes_seen"`
+	HashesQueued   uint64 `json:"hashes_queued"`
+	LookupsMade    uint64 `json:"lookups_made"`
+	TorrentsOK     uint64 `json:"torrents_ok"`
+	TorrentsFailed uint64 `json:"torrents_failed"`
+	NoPeers        uint64 `json:"no_peers"`
+	Blocked        uint64 `json:"blocked"`
+
+	StartedAt string `json:"started_at"`
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -65,8 +71,9 @@ func run() error {
 		fetchTimeout = flag.Duration("fetch-timeout", 30*time.Second, "time limit for downloading metadata from one peer, connecting included")
 		proxyURL     = flag.String("proxy", "", "SOCKS5 proxy for metadata downloads, e.g. socks5://127.0.0.1:9050 for Tor")
 		maxMetaSize  = flag.Int("max-meta-size", 10<<20, "largest torrent metadata accepted, in bytes")
-		logNodes     = flag.Bool("log-nodes", false, `also emit a "node" event for every new DHT node`)
-		logSeen      = flag.Bool("log-seen", false, `also emit a "seen" event for every new info hash in get_peers`)
+		dbPath       = flag.String("db", "dht-scanner.db", "SQLite database file the torrents are stored in")
+		keep         = flag.Duration("keep", 7*24*time.Hour, "how long a torrent is kept in the database; 0 keeps everything")
+		httpAddr     = flag.String("http", "127.0.0.1:8080", "TCP address of the web page and API; empty turns them off. The password comes from "+passwordEnv)
 		allowPrivate = flag.Bool("allow-private", false, "talk to private and loopback addresses (lab use)")
 		verbose      = flag.Bool("v", false, "log every failed metadata download to stderr")
 	)
@@ -90,13 +97,20 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	out := newOutput(os.Stdout, func(err error) {
-		log.Printf("writing to stdout: %v", err)
-		stop()
-	})
-	defer out.Flush()
+	db, err := store.Open(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
 
-	cfg := dht.Config{
+	var (
+		busy    atomic.Int64 // workers not idle
+		fetched atomic.Uint64
+		failed  atomic.Uint64
+		noPeers atomic.Uint64
+		started = time.Now().UTC()
+	)
+	crawler, err := dht.New(dht.Config{
 		Addr:         *addr,
 		Rate:         *rate,
 		NodeQueue:    *nodeQueue,
@@ -104,38 +118,64 @@ func run() error {
 		MaxCrawl:     *dhtCrawl,
 		ReplyTimeout: *dhtTimeout,
 		AllowPrivate: *allowPrivate,
-	}
-	if *logNodes {
-		cfg.OnNode = func(n dht.Node) {
-			out.Emit(nodeEvent{"node", now(), hex.EncodeToString(n.ID[:]), n.Addr.String()})
-		}
-	}
-	if *logSeen {
-		seen := dedup.New[[20]byte](1_000_000)
-		cfg.OnGetPeers = func(ih [20]byte, from netip.AddrPort) {
-			if seen.Add(ih) {
-				out.Emit(seenEvent{"seen", now(), hex.EncodeToString(ih[:]), from.String()})
-			}
-		}
-	}
-	var (
-		done    = dedup.New[[20]byte](2_000_000) // torrents already reported
-		busy    atomic.Int64                     // workers not idle
-		fetched atomic.Uint64
-		failed  atomic.Uint64
-		noPeers atomic.Uint64
-	)
-	// Queueing a torrent we already have would only waste a worker's time.
-	cfg.Want = func(ih [20]byte) bool { return !done.Has(ih) }
-	crawler, err := dht.New(cfg)
+		// Queueing a torrent that is already stored would only waste a
+		// worker's time.
+		Want: func(ih [20]byte) bool { return !db.Has(ih) },
+	})
 	if err != nil {
 		return err
 	}
+
+	snapshot := func() status {
+		s := &crawler.Stats
+		crawling, lookups := crawler.Pending()
+		// A count that fails leaves Stored at zero; the log says why.
+		stored, err := db.Count(ctx)
+		if err != nil && ctx.Err() == nil {
+			log.Printf("counting stored torrents: %v", err)
+		}
+		return status{
+			Stored:         stored,
+			NodeQueue:      crawler.NodeQueueLen(),
+			NodeQueueLimit: *nodeQueue,
+			HashQueue:      crawler.HashQueueLen(),
+			HashQueueLimit: *hashQueue,
+			Crawling:       crawling,
+			CrawlLimit:     *dhtCrawl,
+			Lookups:        lookups,
+			WorkersBusy:    busy.Load(),
+			Workers:        *workers,
+			PacketsSent:    s.PacketsOut.Load(),
+			HashesSeen:     s.Samples.Load(),
+			HashesQueued:   s.Queued.Load(),
+			LookupsMade:    s.Lookups.Load(),
+			TorrentsOK:     fetched.Load(),
+			TorrentsFailed: failed.Load(),
+			NoPeers:        noPeers.Load(),
+			Blocked:        s.Blocked.Load(),
+			StartedAt:      started.Format(time.RFC3339),
+		}
+	}
+
+	var server *web.Server
+	if *httpAddr != "" {
+		server, err = web.New(web.Config{
+			Addr:     *httpAddr,
+			Password: os.Getenv(passwordEnv),
+			Store:    db,
+			Status:   func() any { return snapshot() },
+		})
+		if err != nil {
+			return err
+		}
+	}
+
 	id := crawler.ID()
 	log.Printf("listening on udp %s, node id %x", crawler.LocalAddr(), id[:])
 	if proxy != nil {
 		log.Printf("metadata downloads go through %s; DHT traffic is UDP and is not proxied", proxy.Addr)
 	}
+	log.Printf("torrents are stored in %s", *dbPath)
 
 	fetcher := &metadata.Fetcher{
 		Timeout: *fetchTimeout,
@@ -146,11 +186,34 @@ func run() error {
 		Proxy:       proxy,
 	}
 
+	// fail stops everything when a part the scanner cannot do without ends
+	// with an error. The first error is the one reported.
+	var (
+		failOnce sync.Once
+		failure  error
+	)
+	fail := func(err error) {
+		failOnce.Do(func() { failure = err })
+		stop()
+	}
+
+	var wg sync.WaitGroup
+	if server != nil {
+		wg.Go(func() {
+			log.Printf("web page on http://%s", *httpAddr)
+			if err := server.Run(ctx); err != nil {
+				fail(err)
+			}
+		})
+	}
+
 	// Each worker takes a hash from the queue, asks the DHT who has the
 	// torrent and downloads its metadata from one of those peers. The workers
 	// are the only consumers of the hash queue, so their pace is what pauses
 	// and resumes the DHT crawl.
-	var wg sync.WaitGroup
+	//
+	// The peer that served a torrent is not kept anywhere: its address is
+	// personal data and nothing here needs it.
 	for range *workers {
 		wg.Go(func() {
 			for {
@@ -160,11 +223,11 @@ func run() error {
 					return
 				case cand = <-crawler.Candidates():
 				}
-				if done.Has(cand.InfoHash) {
+				if db.Has(cand.InfoHash) {
 					continue
 				}
 				busy.Add(1)
-				info, peer, err := fetchInfo(ctx, crawler, fetcher, cand, *verbose)
+				info, err := fetchInfo(ctx, crawler, fetcher, cand, *verbose)
 				busy.Add(-1)
 				switch {
 				case errors.Is(err, errNoPeers):
@@ -174,70 +237,84 @@ func run() error {
 					failed.Add(1)
 					continue
 				}
-				if !done.Add(cand.InfoHash) {
+				fresh, err := db.Add(cand.InfoHash, time.Now(), info.Name, info.Files)
+				if err != nil {
+					// The download is lost, the torrent is not: it is not in
+					// the database, so it will be fetched again.
+					failed.Add(1)
+					log.Printf("storing torrent %x: %v", cand.InfoHash[:], err)
 					continue
 				}
-				fetched.Add(1)
-				out.EmitNow(torrentEvent{
-					Type:      "torrent",
-					TS:        now(),
-					InfoHash:  hex.EncodeToString(cand.InfoHash[:]),
-					Name:      info.Name,
-					TotalSize: info.TotalSize,
-					Files:     info.Files,
-					Peer:      peer.String(),
-				})
+				if fresh {
+					fetched.Add(1)
+				}
 			}
 		})
 	}
 
+	// Housekeeping: the statistics line, and the removal of torrents older
+	// than -keep.
 	wg.Go(func() {
-		flush := time.NewTicker(500 * time.Millisecond)
-		defer flush.Stop()
+		purge := func() {
+			if *keep <= 0 {
+				return
+			}
+			n, err := db.Purge(time.Now().Add(-*keep))
+			switch {
+			case err != nil:
+				log.Printf("removing old torrents: %v", err)
+			case n > 0:
+				log.Printf("removed %d torrents older than %v", n, *keep)
+			}
+		}
+		purge()
 		report := time.NewTicker(10 * time.Second)
 		defer report.Stop()
+		expire := time.NewTicker(10 * time.Minute)
+		defer expire.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-flush.C:
-				out.Flush()
+			case <-expire.C:
+				purge()
 			case <-report.C:
-				s := &crawler.Stats
-				crawling, lookups := crawler.Pending()
-				log.Printf("queues: nodes=%d/%d hashes=%d/%d | in flight: crawl=%d/%d lookups=%d workers=%d/%d | dht: sent=%d hashes=%d queued=%d lookups=%d | torrents: ok=%d failed=%d no_peers=%d | blocked=%d",
-					crawler.NodeQueueLen(), *nodeQueue, crawler.HashQueueLen(), *hashQueue,
-					crawling, *dhtCrawl, lookups, busy.Load(), *workers,
-					s.PacketsOut.Load(), s.Samples.Load(), s.Queued.Load(), s.Lookups.Load(),
-					fetched.Load(), failed.Load(), noPeers.Load(), s.Blocked.Load())
+				s := snapshot()
+				log.Printf("queues: nodes=%d/%d hashes=%d/%d | in flight: crawl=%d/%d lookups=%d workers=%d/%d | dht: sent=%d hashes=%d queued=%d lookups=%d | torrents: ok=%d failed=%d no_peers=%d | blocked=%d | stored=%d",
+					s.NodeQueue, s.NodeQueueLimit, s.HashQueue, s.HashQueueLimit,
+					s.Crawling, s.CrawlLimit, s.Lookups, s.WorkersBusy, s.Workers,
+					s.PacketsSent, s.HashesSeen, s.HashesQueued, s.LookupsMade,
+					s.TorrentsOK, s.TorrentsFailed, s.NoPeers, s.Blocked, s.Stored)
 			}
 		}
 	})
 
-	err = crawler.Run(ctx)
-	stop() // a crawler failure must also stop the workers
+	if err := crawler.Run(ctx); err != nil {
+		fail(err)
+	}
+	stop() // the crawler is done: everything else must stop too
 	wg.Wait()
-	return err
+	return failure
 }
 
 var errNoPeers = errors.New("no peers known for this torrent")
 
-// fetchInfo looks up the candidate's peers and tries them in turn. It returns
-// the first usable info dictionary together with the peer that served it.
-func fetchInfo(ctx context.Context, crawler *dht.Crawler, f *metadata.Fetcher, cand dht.Candidate, verbose bool) (*metadata.Info, netip.AddrPort, error) {
+// fetchInfo looks up the candidate's peers and tries them in turn until one
+// delivers a usable info dictionary.
+func fetchInfo(ctx context.Context, crawler *dht.Crawler, f *metadata.Fetcher, cand dht.Candidate, verbose bool) (*metadata.Info, error) {
 	peers, err := crawler.Peers(ctx, cand)
 	if err != nil {
-		return nil, netip.AddrPort{}, err
+		return nil, err
 	}
 	if len(peers) == 0 {
-		return nil, netip.AddrPort{}, errNoPeers
+		return nil, errNoPeers
 	}
 	for _, peer := range peers {
 		var raw []byte
 		if raw, err = f.Fetch(ctx, cand.InfoHash, peer); err == nil {
 			var info *metadata.Info
 			if info, err = metadata.ParseInfo(raw); err == nil {
-				return info, peer, nil
+				return info, nil
 			}
 		}
 		if ctx.Err() != nil {
@@ -247,5 +324,5 @@ func fetchInfo(ctx context.Context, crawler *dht.Crawler, f *metadata.Fetcher, c
 			log.Printf("metadata %x from %s: %v", cand.InfoHash[:], peer, err)
 		}
 	}
-	return nil, netip.AddrPort{}, err
+	return nil, err
 }

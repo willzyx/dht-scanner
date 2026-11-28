@@ -100,12 +100,6 @@ type Config struct {
 	Bootstrap []string
 	// AllowPrivate accepts private and loopback addresses. For tests and labs.
 	AllowPrivate bool
-	// OnNode, if set, is called for every node added to the node queue.
-	// It runs on the read loop and must not block.
-	OnNode func(Node)
-	// OnGetPeers, if set, is called for every get_peers query received.
-	// It runs on the read loop and must not block.
-	OnGetPeers func(infoHash [20]byte, from netip.AddrPort)
 }
 
 // Stats are monotonically increasing counters.
@@ -495,9 +489,6 @@ func (c *Crawler) addNodes(nodes []Node) {
 			continue
 		}
 		c.Stats.Nodes.Add(1)
-		if c.cfg.OnNode != nil {
-			c.cfg.OnNode(n)
-		}
 		c.nodes <- n // never blocks, see the capacity chosen in New
 	}
 }
@@ -529,9 +520,6 @@ func (c *Crawler) handleQuery(msg bencode.Dict, from netip.AddrPort) {
 			return
 		}
 		c.Stats.GetPeers.Add(1)
-		if c.cfg.OnGetPeers != nil {
-			c.cfg.OnGetPeers(ih, from)
-		}
 		// Claim to be close to the info hash so the peer announces to us.
 		id := neighborID(ih, c.id)
 		c.send(reply(tid, bencode.Dict{

@@ -34,6 +34,22 @@ func TestParseCompactNodes(t *testing.T) {
 	}
 }
 
+func TestTickQuotaAddsUpToTheRate(t *testing.T) {
+	for _, rate := range []int{1, 7, 99, 100, 150, 250, 500, 1234} {
+		var credit, sent int
+		for range 3 * ticksPerSecond {
+			n := tickQuota(rate, &credit)
+			if n > rate/ticksPerSecond+1 {
+				t.Fatalf("rate %d: %d nodes in one tick", rate, n)
+			}
+			sent += n
+		}
+		if sent != 3*rate {
+			t.Errorf("rate %d: %d nodes in three seconds, want %d", rate, sent, 3*rate)
+		}
+	}
+}
+
 func TestNeighborID(t *testing.T) {
 	var target, own ID
 	copy(target[:], strings.Repeat("t", 20))

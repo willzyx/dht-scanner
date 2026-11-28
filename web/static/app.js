@@ -21,6 +21,8 @@ const empty = document.getElementById("empty");
 let newestId = 0;
 let oldestId = 0;
 let crawling = true;
+let loaded = false; // the first torrents have arrived
+let refreshing = null; // the refresh under way, if there is one
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -163,6 +165,8 @@ async function toggleCrawling() {
   crawlingButton.disabled = true;
   try {
     await postJSON("/api/crawling", { enabled: !crawling });
+    // A refresh that began before the switch may not show it yet.
+    await refreshing;
     await refresh();
   } catch (err) {
     notice.textContent = "Could not switch crawling. Try again.";
@@ -172,8 +176,33 @@ async function toggleCrawling() {
   }
 }
 
-async function refresh() {
+// loadLatest fills the empty page with the newest torrents.
+async function loadLatest() {
+  const data = await getJSON("/api/torrents?limit=" + INITIAL);
+  showOlder(data.torrents);
+  if (data.torrents.length > 0) newestId = data.torrents[0].id;
+  empty.hidden = data.torrents.length > 0;
+  olderButton.hidden = data.torrents.length < INITIAL;
+  loaded = true;
+}
+
+// refresh brings the page up to date. Only one runs at a time: two requests
+// for what is newer than the same torrent would both put their answer on the
+// page. Whoever asks while one is under way gets that one.
+function refresh() {
+  if (!refreshing) {
+    refreshing = update().finally(() => {
+      refreshing = null;
+    });
+  }
+  return refreshing;
+}
+
+async function update() {
   try {
+    // Until the first load has worked there is nothing to be newer than, and
+    // asking for what is newer would start the list from its oldest end.
+    if (!loaded) await loadLatest();
     const [newer, stats] = await Promise.all([
       getJSON("/api/torrents?after=" + newestId + "&limit=200"),
       getJSON("/api/stats"),
@@ -199,21 +228,13 @@ async function loadOlder() {
   }
 }
 
-async function start() {
-  try {
-    const data = await getJSON("/api/torrents?limit=" + INITIAL);
-    showOlder(data.torrents);
-    if (data.torrents.length > 0) newestId = data.torrents[0].id;
-    empty.hidden = data.torrents.length > 0;
-    olderButton.hidden = data.torrents.length < INITIAL;
-  } catch (err) {
-    notice.textContent = "Could not load the list. Retrying...";
-    notice.hidden = false;
-  }
-  olderButton.addEventListener("click", loadOlder);
-  crawlingButton.addEventListener("click", toggleCrawling);
+// poll refreshes the page for as long as it is open. The pause is counted
+// from the end of a refresh, so a slow scanner is asked less often.
+async function poll() {
   await refresh();
-  setInterval(refresh, POLL_MS);
+  setTimeout(poll, POLL_MS);
 }
 
-start();
+olderButton.addEventListener("click", loadOlder);
+crawlingButton.addEventListener("click", toggleCrawling);
+poll();

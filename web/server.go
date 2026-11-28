@@ -109,7 +109,8 @@ func New(cfg Config) (*Server, error) {
 	}, nil
 }
 
-// Run serves until ctx is cancelled, then shuts down and returns nil.
+// Run serves until ctx is cancelled, then shuts down and returns nil. By then
+// no request is being handled any more, so the caller may close the store.
 func (s *Server) Run(ctx context.Context) error {
 	ln, err := net.Listen("tcp", s.cfg.Addr)
 	if err != nil {
@@ -123,14 +124,19 @@ func (s *Server) Run(ctx context.Context) error {
 		IdleTimeout:       time.Minute,
 		MaxHeaderBytes:    16 << 10,
 	}
-	stop := context.AfterFunc(ctx, func() {
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		srv.Shutdown(shutdown)
-	})
-	defer stop()
-	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+	select {
+	case err := <-served:
 		return err
+	case <-ctx.Done():
+	}
+	// Shutdown waits for the requests in flight; the ones still not done when
+	// the time is up are cut off.
+	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdown); err != nil {
+		srv.Close()
 	}
 	return nil
 }

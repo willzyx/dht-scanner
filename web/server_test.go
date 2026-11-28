@@ -1,10 +1,12 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -568,5 +570,81 @@ func TestCrawlingSwitchReportsAFailureToSave(t *testing.T) {
 	}
 	if !f.crawling.Load() {
 		t.Error("crawling changed although saving failed")
+	}
+}
+
+// Run does not return while a request is still being answered: what the
+// caller does next is close the store the request reads from.
+func TestRunWaitsForRequestsInFlight(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	// A port that is free: Run does its own listening.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	srv, err := New(Config{
+		Addr: addr, Password: password, Store: db,
+		Status: func() any {
+			close(entered)
+			<-release
+			return map[string]any{}
+		},
+		SetCrawling: func(bool) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := srv.newSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ran := make(chan error, 1)
+	go func() { ran <- srv.Run(ctx) }()
+
+	status := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest("GET", "http://"+addr+"/api/stats", nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookie, Value: token})
+		// The server may not be listening yet.
+		for range 100 {
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				time.Sleep(20 * time.Millisecond)
+				continue
+			}
+			resp.Body.Close()
+			status <- resp.StatusCode
+			return
+		}
+		status <- 0
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request never reached the server")
+	}
+	cancel()
+	select {
+	case err := <-ran:
+		t.Fatalf("Run returned %v while a request was still being answered", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	if err := <-ran; err != nil {
+		t.Errorf("Run = %v, want nil", err)
+	}
+	if code := <-status; code != http.StatusOK {
+		t.Errorf("the request in flight got status %d, want 200", code)
 	}
 }

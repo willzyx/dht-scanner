@@ -336,12 +336,9 @@ func (c *Crawler) Run(ctx context.Context) error {
 // sendLoop visits queued nodes, as fast as the configured rate allows and only
 // while sampleBudget permits.
 func (c *Crawler) sendLoop(ctx context.Context) {
-	interval, perTick := 10*time.Millisecond, c.cfg.Rate/100
-	if c.cfg.Rate < 100 {
-		interval, perTick = time.Second/time.Duration(c.cfg.Rate), 1
-	}
-	tick := time.NewTicker(interval)
+	tick := time.NewTicker(time.Second / ticksPerSecond)
 	defer tick.Stop()
+	var credit int
 	// Checking ten times per timeout keeps a slot from outliving it by much.
 	expire := time.NewTicker(min(max(c.cfg.ReplyTimeout/10, 50*time.Millisecond), time.Second))
 	defer expire.Stop()
@@ -355,7 +352,7 @@ func (c *Crawler) sendLoop(ctx context.Context) {
 		case <-tick.C:
 		}
 	drain:
-		for range min(perTick, c.sampleBudget()) {
+		for range min(tickQuota(c.cfg.Rate, &credit), c.sampleBudget()) {
 			select {
 			case n := <-c.nodes:
 				c.sent.Add(1)
@@ -366,6 +363,20 @@ func (c *Crawler) sendLoop(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// ticksPerSecond is how often sendLoop wakes up to visit nodes.
+const ticksPerSecond = 100
+
+// tickQuota returns how many nodes one tick may visit at the given rate per
+// second. A rate is seldom a multiple of the ticks in a second; what does not
+// divide is kept in credit for the ticks to come, so that over a second the
+// quotas add up to the rate exactly.
+func tickQuota(rate int, credit *int) int {
+	*credit += rate
+	n := *credit / ticksPerSecond
+	*credit %= ticksPerSecond
+	return n
 }
 
 // bootstrapLoop seeds the crawl and re-seeds it whenever it runs dry. A

@@ -1,0 +1,20 @@
+// The description of a torrent as it is kept in the "data" column of the
+// torrent table. Field numbers are part of the stored format: never reuse or
+// renumber them.
+syntax = "proto3";
+
+package dhtscanner;
+
+option go_package = "dht-scanner/store";
+
+message Torrent {
+  string name = 1;
+  repeated TorrentFile files = 2;
+}
+
+message TorrentFile {
+  // Path inside the torrent, with "/" between directories.
+  string path = 1;
+  // Size in bytes.
+  int64 size = 2;
+}

@@ -2,6 +2,7 @@ package dht
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"strings"
@@ -336,6 +337,12 @@ func TestGetPeersThenAnnounce(t *testing.T) {
 		t.Errorf("known peers = %v, want one with port %d", cand.Known, clientPort)
 	}
 
+	// A peer on a port where no BitTorrent client listens is not queued.
+	write(t, conn, bencode.Dict{
+		"t": "t5", "y": "q", "q": "announce_peer",
+		"a": bencode.Dict{"id": sender, "info_hash": strings.Repeat("p", 20), "port": 25, "token": token},
+	})
+
 	// The same torrent announced again is not queued twice.
 	write(t, conn, bencode.Dict{
 		"t": "t4", "y": "q", "q": "announce_peer",
@@ -465,11 +472,12 @@ func TestSampledHashIsQueuedAndLookedUp(t *testing.T) {
 	}
 	lookupTID, _ := bencode.Str(q, "t")
 
-	// The answer mixes a usable peer, a peer with port 0 and a malformed entry.
+	// The answer mixes a usable peer, a peer with port 0, one on the SSH port
+	// and a malformed entry.
 	write(t, conn, bencode.Dict{
 		"t": lookupTID, "y": "r",
 		"r": bencode.Dict{"id": remote, "token": "x", "values": []any{
-			"\x7f\x00\x00\x01\x1a\xe1", "\x7f\x00\x00\x01\x00\x00", "short",
+			"\x7f\x00\x00\x01\x1a\xe1", "\x7f\x00\x00\x01\x00\x00", "\x7f\x00\x00\x01\x00\x16", "short",
 		}},
 	})
 	res := <-done
@@ -481,6 +489,32 @@ func TestSampledHashIsQueuedAndLookedUp(t *testing.T) {
 	}
 	if got := c.Stats.LookupsWithPeers.Load(); got != 1 {
 		t.Errorf("LookupsWithPeers = %d, want 1", got)
+	}
+}
+
+// One reply cannot fill the hash queue: only its first hashes are taken.
+func TestSamplesPerReplyAreLimited(t *testing.T) {
+	c := startCrawler(t, Config{})
+	conn := dial(t, c)
+	remote := strings.Repeat("r", 20)
+
+	var samples strings.Builder
+	for i := range maxSamplesPerReply + 50 {
+		fmt.Fprintf(&samples, "%020d", i)
+	}
+	tid := introduce(t, conn, remote)
+	write(t, conn, bencode.Dict{"t": tid, "y": "r", "r": bencode.Dict{"id": remote, "samples": samples.String()}})
+	// The pong shows that the reply before it has been dealt with.
+	roundTrip(t, conn, bencode.Dict{"t": "p2", "y": "q", "q": "ping", "a": bencode.Dict{"id": remote}})
+
+	if got := c.HashQueueLen(); got != maxSamplesPerReply {
+		t.Errorf("hash queue holds %d candidates, want %d", got, maxSamplesPerReply)
+	}
+	if got := c.Stats.Samples.Load(); got != maxSamplesPerReply {
+		t.Errorf("Samples = %d, want %d", got, maxSamplesPerReply)
+	}
+	if cand := expectCandidate(t, c); string(cand.InfoHash[:]) != fmt.Sprintf("%020d", 0) {
+		t.Errorf("first candidate is %q, want the first hash of the reply", cand.InfoHash[:])
 	}
 }
 

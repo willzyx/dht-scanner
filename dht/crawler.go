@@ -53,6 +53,15 @@ const (
 	queuedPeriod        = 30 * time.Minute
 	// maxPeersPerLookup bounds the peers kept from one get_peers reply.
 	maxPeersPerLookup = 8
+	// minPeerPort is the lowest port a peer is connected to. BitTorrent
+	// clients do not listen on the ports below it, mail and SSH servers do,
+	// and the address of a peer is whatever a stranger says it is.
+	minPeerPort = 1024
+	// maxSamplesPerReply bounds the hashes taken from one sample reply. Nodes
+	// send about twenty, and seventy is all that fits in a packet that is not
+	// fragmented. Without a bound a single 64 KB reply would fill the whole
+	// hash queue with hashes of its sender's choosing.
+	maxSamplesPerReply = 100
 	// Honest replies carry 8 nodes. Capping what we accept limits how many
 	// packets a single (possibly spoofed) reply can make us send.
 	maxNodesPerReply = 16
@@ -121,7 +130,7 @@ type Stats struct {
 	GetPeers         atomic.Uint64 // get_peers queries received
 	Announces        atomic.Uint64 // valid announce_peer queries received
 	BadTokens        atomic.Uint64
-	Samples          atomic.Uint64 // info hashes received via BEP 51
+	Samples          atomic.Uint64 // info hashes taken from BEP 51 samples
 	Queued           atomic.Uint64 // of those and of announces, new and queued
 	Overflow         atomic.Uint64 // candidates refused at the hash ceiling
 	Blocked          atomic.Uint64 // packets not sent to a non-public address
@@ -480,11 +489,12 @@ func (c *Crawler) handleReply(msg bencode.Dict, from netip.AddrPort) {
 	}
 }
 
-// handleSamples queues the hashes of a BEP 51 sample. The node that sent them
-// took them from its own announce store, so it is remembered as the place to
-// ask for peers; no iterative lookup is needed.
+// handleSamples queues the hashes of a BEP 51 sample, the first
+// maxSamplesPerReply of them. The node that sent them took them from its own
+// announce store, so it is remembered as the place to ask for peers; no
+// iterative lookup is needed.
 func (c *Crawler) handleSamples(samples string, source Node) {
-	n := len(samples) / len(ID{})
+	n := min(len(samples)/len(ID{}), maxSamplesPerReply)
 	c.Stats.Samples.Add(uint64(n))
 	for i := range n {
 		var ih ID
@@ -515,7 +525,7 @@ func (c *Crawler) parsePeers(r bencode.Dict) []netip.AddrPort {
 	var peers []netip.AddrPort
 	for _, v := range values {
 		s, _ := v.(string)
-		if peer, ok := parseCompactPeer(s); ok && c.usable(peer) {
+		if peer, ok := parseCompactPeer(s); ok && peer.Port() >= minPeerPort && c.usable(peer) {
 			peers = append(peers, peer)
 			if len(peers) == maxPeersPerLookup {
 				break
@@ -593,7 +603,7 @@ func (c *Crawler) handleQuery(msg bencode.Dict, from netip.AddrPort) {
 		if implied, _ := bencode.Int(args, "implied_port"); implied == 0 {
 			port, _ = bencode.Int(args, "port")
 		}
-		if port <= 0 || port > 65535 {
+		if port < minPeerPort || port > 65535 {
 			return
 		}
 		c.Stats.Announces.Add(1)

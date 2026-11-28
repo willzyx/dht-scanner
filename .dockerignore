@@ -1,0 +1,10 @@
+.git/
+.idea/
+*.jsonl
+.gitignore
+.editorconfig
+.dockerignore
+Dockerfile
+docker-compose.yml
+LICENSE
+tor/

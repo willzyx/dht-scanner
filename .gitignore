@@ -32,3 +32,13 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# IDE
+.idea/
+*.iml
+
+# Crawler output: torrent names and peer IP addresses
+*.jsonl
+
+# Binaries built with `go build`
+/dht-scanner

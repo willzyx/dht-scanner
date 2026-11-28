@@ -42,3 +42,11 @@ go.work.sum
 
 # Binaries built with `go build`
 /dht-scanner
+
+# Generated from the .proto files by `go generate ./store`
+*.pb.go
+
+# The scanner's database
+*.db
+*.db-wal
+*.db-shm

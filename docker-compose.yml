@@ -28,10 +28,13 @@ services:
     # cannot carry, so it still leaves from this host's own address.
     # Drop the -proxy argument to connect to peers directly.
     #
-    # The web page and the API speak plain HTTP and listen on localhost only,
-    # on port 8468 unless WEB_PORT in .env names another.
-    # To reach them from elsewhere put a TLS reverse proxy in front, or use an
-    # SSH tunnel; do not change -http to a public address without one.
+    # The web page and the API listen on every address of this host, on port
+    # 8468 unless WEB_PORT in .env names another, so that they can be used
+    # from the local network. They speak plain HTTP: the password and the
+    # session cookie cross that network in the clear. On a host with a public
+    # address this opens the page to the Internet; there, put 127.0.0.1 or
+    # the address of the local network in place of 0.0.0.0, or close the port
+    # in the firewall.
     #
     # The crawler throttles itself through two queues. Their sizes are
     # thresholds, not hard limits: nothing is discarded when one is crossed.
@@ -52,7 +55,7 @@ services:
       - -addr=:6881
       - -proxy=unix:///run/tor/socks
       - -db=/data/dht-scanner.db
-      - -http=127.0.0.1:${WEB_PORT:-8468}
+      - -http=0.0.0.0:${WEB_PORT:-8468}
     volumes:
       - data:/data
       # Tor's SOCKS socket, see the tor service.

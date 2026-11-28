@@ -45,13 +45,13 @@ Once the hash queue has filled, the workers set the pace of everything: the craw
 - **Connections to peers are TCP and go through Tor.** Peers see the address of a Tor exit. The Tor Project asks people not to run BitTorrent over Tor; the traffic here is metadata only and small, and `-workers` is the knob that keeps it so.
 - **Peers on ports below 1024 are not connected to.** A peer's address is whatever a DHT node says it is, BitTorrent clients do not listen down there, and mail and SSH servers do.
 - **Nothing is ever sent to a private, reserved or local address.** That covers `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, loopback, link-local (the cloud metadata address included), `100.64.0.0/10`, the documentation, benchmarking, multicast and reserved ranges, and every network the host is directly attached to. The check sits at the one place a UDP packet leaves the scanner, and peer addresses pass the same filter before a worker sees them. IPv6 is not used at all.
-- **The web page listens on localhost only**, port 8468, in plain HTTP. See [The web page](#the-web-page) before opening it to anything else.
+- **The web page listens on every address of the host**, port 8468, in plain HTTP, so that it can be opened from the local network. On a host with a public address that means from the Internet too: see [The web page](#the-web-page).
 
 ## Machine requirements
 
 - Linux with Docker and compose v2. The compose file uses host networking, which a DHT node needs.
 - Internet. The UDP port does not have to be reachable from outside: the scanner works behind NAT.
-- Port 8468 on localhost must be free, and UDP port 6881. If 8468 is taken, set `WEB_PORT` in `.env` to another port for the web page. Tor takes no port; to use a Tor the host already runs, delete the `tor` service and point `-proxy` at it, e.g. `socks5://127.0.0.1:9050`.
+- TCP port 8468 and UDP port 6881 must be free. If 8468 is taken, set `WEB_PORT` in `.env` to another port for the web page. Tor takes no port; to use a Tor the host already runs, delete the `tor` service and point `-proxy` at it, e.g. `socks5://127.0.0.1:9050`.
 - Disk for the database: through Tor about 24 thousand torrents a day at 2.6 KB each, so roughly 65 MB a day and under 500 MB for the week that is kept. These are estimates from a sample of 434 torrents, not a measured week.
 
 It is light. A few minutes after the start the scanner uses about 14 MB of RAM and Tor about 65 MB, 1 to 2% of a core each. The images are 27 MB and 53 MB. Nothing in the scanner grows with the time it runs: its queues and its memories of what it has seen have a fixed size. A run of several days has not been measured all the same.
@@ -74,7 +74,7 @@ docker compose up -d --build
 docker logs -f dht-crawler
 ```
 
-Then open <http://127.0.0.1:8468> and log in. The first torrents come 20 to 40 seconds after the start, once Tor has connected.
+Then open <http://127.0.0.1:8468>, or port 8468 of the host from another machine on the local network, and log in. The first torrents come 20 to 40 seconds after the start, once Tor has connected.
 
 The log has a line of statistics every 10 seconds:
 
@@ -99,7 +99,7 @@ One page: the latest torrents, newest on top. It opens with the latest hundred. 
 - **Pause crawling / Resume crawling.** The button next to the status line stops the scanner taking new work: it visits no further DHT nodes, and the workers take no further hashes. Work already under way is finished, which for a worker in the middle of a torrent's peers can take a few minutes. Both queues stay as they are, and resuming continues from them. While paused the scanner still answers the queries other DHT nodes send it, and the database and this page work as usual. The switch is kept in the database, so a scanner that was paused comes back paused after a restart.
 
 - **Password.** The page and the API need a session, which the login form opens with `WEB_PASSWORD`. A session lasts seven days and lives in the scanner's memory, so a restart logs everyone out. Five wrong passwords from one address within a minute and that address has to wait.
-- **Plain HTTP, localhost only.** There is no TLS in the scanner. To use the page from another machine, open an SSH tunnel (`ssh -L 8468:127.0.0.1:8468 host`) or put a reverse proxy with TLS in front. Changing `-http` to a public address without one sends the password and the session cookie in clear text.
+- **Plain HTTP, open to the local network.** There is no TLS in the scanner, and as set up in [docker-compose.yml](docker-compose.yml) it listens on every address of the host: `http://HOST:8468` works from any machine that can reach it. The password and the session cookie travel in clear text, which is tolerable on a network you trust and nowhere else. If the host has a public address, do not leave it so: change `0.0.0.0` in `-http` to `127.0.0.1` or to the host's address on the local network, or close the port in the firewall, and for access from outside use an SSH tunnel (`ssh -L 8468:127.0.0.1:8468 host`) or a reverse proxy with TLS.
 - **Names are untrusted text.** Torrent and file names are written by strangers. The page puts them into the document as text only, and a Content-Security-Policy forbids inline scripts and anything from another origin.
 
 ### API
@@ -179,7 +179,7 @@ The flags go into `command` in [docker-compose.yml](docker-compose.yml). Besides
 | `-proxy` | none | SOCKS5 proxy for the connections to peers: `socks5://127.0.0.1:9050`, with `user:password@` before the host if it wants them, or `unix:///run/tor/socks` for one that listens on a Unix socket |
 | `-db` | `dht-scanner.db` | the database file |
 | `-keep` | `168h` | how long a torrent stays in the database; `0` keeps everything |
-| `-http` | `127.0.0.1:8468` | address of the web page and the API; empty turns them off |
+| `-http` | `127.0.0.1:8468` | address of the web page and the API; empty turns them off. The compose file sets `0.0.0.0:8468` |
 | `-rate` | 500 | upper limit on nodes visited per second; in practice `-dht-crawl` and the hash queue bind first |
 | `-max-meta-size` | 1048576 | largest metadata accepted, in bytes; a torrent with more is not downloaded |
 | `-v` | off | log every failed metadata download with its reason |

@@ -9,7 +9,14 @@ option go_package = "dht-scanner/store";
 
 message Torrent {
   string name = 1;
+  // The first files of the torrent, as many as the scanner keeps.
   repeated TorrentFile files = 2;
+  // How many files the torrent has and what they add up to in bytes, the
+  // files left out above included. Rows written before these two fields
+  // existed lack both and hold every file: for them the numbers are taken
+  // from the files.
+  int64 file_count = 3;
+  int64 total_size = 4;
 }
 
 message TorrentFile {

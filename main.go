@@ -78,7 +78,7 @@ func run() error {
 		dhtTimeout   = flag.Duration("dht-timeout", 5*time.Second, "how long to wait for a DHT node's reply")
 		fetchTimeout = flag.Duration("fetch-timeout", 30*time.Second, "time limit for downloading metadata from one peer, connecting included")
 		proxyURL     = flag.String("proxy", "", "SOCKS5 proxy for metadata downloads, e.g. socks5://127.0.0.1:9050 for Tor")
-		maxMetaSize  = flag.Int("max-meta-size", 10<<20, "largest torrent metadata accepted, in bytes")
+		maxMetaSize  = flag.Int("max-meta-size", 4<<20, "largest torrent metadata accepted, in bytes; every worker may hold this much at once")
 		dbPath       = flag.String("db", "dht-scanner.db", "SQLite database file the torrents are stored in")
 		keep         = flag.Duration("keep", 7*24*time.Hour, "how long a torrent is kept in the database; 0 keeps everything")
 		httpAddr     = flag.String("http", "127.0.0.1:8468", "TCP address of the web page and API; empty turns them off. The password comes from "+passwordEnv)
@@ -279,7 +279,7 @@ func run() error {
 					failed.Add(1)
 					continue
 				}
-				fresh, err := db.Add(cand.InfoHash, time.Now(), info.Name, info.Files)
+				fresh, err := db.Add(cand.InfoHash, time.Now(), info)
 				if err != nil {
 					// The download is lost, the torrent is not: it is not in
 					// the database, so it will be fetched again.

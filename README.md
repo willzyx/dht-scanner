@@ -16,7 +16,7 @@ A torrent goes through four steps.
 1. **Entering the network.** At start the scanner asks four well-known DHT routers for the addresses of some nodes. This happens once.
 2. **The crawl.** The scanner takes a node from the *node queue* and asks it for a sample of the info hashes it stores peers for ([BEP 51](https://www.bittorrent.org/beps/bep_0051.html), `sample_infohashes`). The reply carries two things: hashes, which go on the *hash queue* unless the torrent is already in the database, and the addresses of other nodes, which go back on the node queue. Every query aims at a random point of the DHT's address space, so each step lands in a different part of the network.
 3. **Finding peers.** A worker takes a hash from the hash queue and asks the node the hash came from who has that torrent (`get_peers`). That node listed the hash because it stores its peers, so one question to it is enough.
-4. **Fetching the metadata.** The worker tries the peers it was given, up to eight, one after another: BitTorrent handshake, extension protocol ([BEP 10](https://www.bittorrent.org/beps/bep_0010.html)), `ut_metadata` ([BEP 9](https://www.bittorrent.org/beps/bep_0009.html)). What arrives is checked against the info hash (SHA-1, or SHA-256 for v2 torrents) before anything is read from it, so a peer cannot make up a file list. The first peer that delivers ends the search, and the torrent is stored.
+4. **Fetching the metadata.** The worker tries the peers it was given, up to eight, one after another: BitTorrent handshake, extension protocol ([BEP 10](https://www.bittorrent.org/beps/bep_0010.html)), `ut_metadata` ([BEP 9](https://www.bittorrent.org/beps/bep_0009.html)). What arrives is checked against the info hash (SHA-1, or SHA-256 for v2 torrents) before anything is read from it, so a peer cannot make up a file list. The first peer that delivers ends the search, and the torrent is stored: its name, the number and total size of its files, and the first 150 of them.
 
 The scanner also answers the queries other nodes send it and presents itself to every node as a close neighbour. Torrents that are announced to it as a result join the hash queue too. This adds a handful of torrents a minute.
 
@@ -52,6 +52,8 @@ Once the hash queue has filled, the workers set the pace of everything: the craw
 - Disk for the database: through Tor about 24 thousand torrents a day at 2.6 KB each, so roughly 65 MB a day and under 500 MB for the week that is kept. These are estimates from a sample of 434 torrents, not a measured week.
 
 It is light. A few minutes after the start the scanner uses about 14 MB of RAM and Tor about 65 MB, 1 to 2% of a core each. The images are 27 MB and 53 MB. Nothing in the scanner grows with the time it runs: its queues and its memories of what it has seen have a fixed size. A run of several days has not been measured all the same.
+
+What strangers send is bounded too, see [Limits on what a torrent may be](#limits-on-what-a-torrent-may-be). The scanner's container may use 1 GB (`mem_limit` in [docker-compose.yml](docker-compose.yml)); past that Docker restarts it and leaves the rest of the host alone.
 
 ## Setup
 
@@ -89,7 +91,7 @@ In a 34-minute run through Tor the scanner found 579 torrents, about 17 a minute
 
 ## The web page
 
-One page: the latest torrents, newest on top. It opens with the latest hundred. Each shows when it was found, its name, total size, number of files, info hash and its first five files; a link under it loads the rest. Every three seconds the page asks for what was found since and puts it on top. A line at the top shows how many torrents are stored and how busy the scanner is. There is no search.
+One page: the latest torrents, newest on top. It opens with the latest hundred. Each shows when it was found, its name, total size, number of files, info hash and its first five files; a button under it loads the rest of the files that were kept, 150 at most. Every three seconds the page asks for what was found since and puts it on top. A line at the top shows how many torrents are stored and how busy the scanner is. There is no search.
 
 - **Pause crawling / Resume crawling.** The button next to the status line stops the scanner taking new work: it visits no further DHT nodes, and the workers take no further hashes. Work already under way is finished, which for a worker in the middle of a torrent's peers can take a few minutes. Both queues stay as they are, and resuming continues from them. While paused the scanner still answers the queries other DHT nodes send it, and the database and this page work as usual. The switch is kept in the database, so a scanner that was paused comes back paused after a restart.
 
@@ -106,7 +108,7 @@ The same session cookie opens the API. Everything is `GET` and returns JSON.
 | `/api/torrents` | the latest torrents, newest first; `limit` up to 200, 50 by default |
 | `/api/torrents?before=ID` | torrents older than `ID`, newest first |
 | `/api/torrents?after=ID` | torrents found after `ID`, oldest first: ask again with the last `id` you got to follow the list |
-| `/api/torrents/INFOHASH` | one torrent with all of its files |
+| `/api/torrents/INFOHASH` | one torrent with all the files kept for it, 150 at most |
 | `/api/stats` | the scanner's queues and counters; `crawling` is `false` while paused |
 
 One request changes something: `POST /api/crawling` with the JSON body `{"enabled": false}` pauses the scanner and `{"enabled": true}` resumes it. The body has to be sent as `application/json`.
@@ -115,7 +117,7 @@ One request changes something: `POST /api/crawling` with the JSON body `{"enable
 {"id":37,"infohash":"0123456789abcdef0123456789abcdef01234567","found_at":"2026-11-28T20:28:30Z","name":"Example","total_size":1048586,"file_count":2,"files":[{"path":"docs/readme.txt","size":10},{"path":"setup.exe","size":1048576}]}
 ```
 
-In a listing `files` holds the first five files; `file_count` and `total_size` always cover all of them. `id` grows with every torrent stored and is never reused.
+In a listing `files` holds the first five files, and under the torrent's own path the first 150. `file_count` and `total_size` always cover every file of the torrent, those that were not kept included. `id` grows with every torrent stored and is never reused.
 
 ```sh
 curl -s -c cookies.txt --data-urlencode "password=$WEB_PASSWORD" http://127.0.0.1:8468/login
@@ -132,7 +134,7 @@ One Docker volume, **`dht-scanner-data`**, holds a SQLite database with two tabl
 | `id` | grows with every torrent; the order of discovery |
 | `infohash` | the torrent's info hash, 20 bytes |
 | `found_at` | when the metadata arrived, Unix seconds |
-| `data` | the torrent's name and its files (path and size), as one protobuf message |
+| `data` | the torrent's name, the number and total size of its files and the first 150 of them (path and size), as one protobuf message |
 
 The message is described in [store/torrent.proto](store/torrent.proto); on a sample of 434 torrents it is a quarter smaller than the same data in JSON. The price is that `sqlite3` alone cannot show a torrent's name or files: read them through the API, or decode `data` with the `.proto`.
 
@@ -141,6 +143,23 @@ The message is described in [store/torrent.proto](store/torrent.proto); on a sam
 - **A torrent is kept for a week** (`-keep`), then deleted. If it is found again later, it is stored as a new find.
 - **The peer that served a torrent is not stored**, nor is anything else about who has it.
 - **Torrent names can be anything**, the names of illegal content included.
+
+### Limits on what a torrent may be
+
+A torrent's description is written by whoever made the torrent, and the only thing known about it is that it matches its hash. So everything taken from it has a limit, and a row of the database cannot grow past about 160 KB.
+
+| Limit | Value | Past it |
+|---|---|---|
+| Metadata of one torrent | 4 MB (`-max-meta-size`) | the torrent is not fetched |
+| Values in the metadata (every string, number, list and dictionary) | 500 000, room for about a hundred thousand files | the torrent is refused |
+| Files kept | the first 150 | the rest are counted and sized, not stored |
+| Name and each file path | 1024 bytes | cut |
+| A file's size | from 0 up | a negative size counts as 0 |
+| Values in one DHT packet or peer message | 4096 | the packet is ignored, the peer is given up on |
+
+The limit on values is what keeps memory in check: decoded, two bytes of metadata can become a map, and without it 10 MB of nothing but empty entries took 1.4 GB to read. With it the same input is refused after 65 MB, and only one description is decoded at a time. The worst the downloads themselves can hold is `-workers` times `-max-meta-size`: 400 MB with the proxy defaults, and 4 GB with the 1000 workers of a scanner run without a proxy, so lower one of the two there if the machine is small.
+
+A refused torrent is not stored, so it is fetched and refused again when its hash comes round, like any other failure. Torrents stored before the 150-file limit keep all their files until they expire.
 
 The scanner container's file system is read-only; it can write only to this volume. The password lives in `.env`, and compose passes it to the container as an environment variable, which `docker inspect` can show: access to Docker on the host equals access to the page.
 
@@ -156,7 +175,7 @@ The flags go into `command` in [docker-compose.yml](docker-compose.yml). Besides
 | `-keep` | `168h` | how long a torrent stays in the database; `0` keeps everything |
 | `-http` | `127.0.0.1:8468` | address of the web page and the API; empty turns them off |
 | `-rate` | 500 | upper limit on nodes visited per second; in practice `-dht-crawl` and the hash queue bind first |
-| `-max-meta-size` | 10485760 | largest metadata accepted, in bytes |
+| `-max-meta-size` | 4194304 | largest metadata accepted, in bytes; the workers together can hold `-workers` times this |
 | `-v` | off | log every failed metadata download with its reason |
 | `-allow-private` | off | turns the address filter off; for tests on a closed network only |
 

@@ -47,16 +47,11 @@ type Entry struct {
 	InfoHash [20]byte
 	FoundAt  time.Time
 	Name     string
-	Files    []metadata.File
-}
-
-// TotalSize returns the sum of the file sizes.
-func (e *Entry) TotalSize() int64 {
-	var total int64
-	for _, f := range e.Files {
-		total += f.Size
-	}
-	return total
+	// Files holds the files that were kept, see metadata.MaxFiles. FileCount
+	// and TotalSize cover all of the torrent's files.
+	Files     []metadata.File
+	FileCount int
+	TotalSize int64
 }
 
 // Store is a database of torrents. It is safe for concurrent use.
@@ -141,9 +136,14 @@ func (s *Store) Has(infoHash [20]byte) bool {
 
 // Add stores a torrent found at foundAt and reports whether it was new. A
 // torrent that is already stored is left as it is.
-func (s *Store) Add(infoHash [20]byte, foundAt time.Time, name string, files []metadata.File) (fresh bool, err error) {
-	msg := &Torrent{Name: name, Files: make([]*TorrentFile, len(files))}
-	for i, f := range files {
+func (s *Store) Add(infoHash [20]byte, foundAt time.Time, info *metadata.Info) (fresh bool, err error) {
+	msg := &Torrent{
+		Name:      info.Name,
+		Files:     make([]*TorrentFile, len(info.Files)),
+		FileCount: int64(info.FileCount),
+		TotalSize: info.TotalSize,
+	}
+	for i, f := range info.Files {
 		msg.Files[i] = &TorrentFile{Path: f.Path, Size: f.Size}
 	}
 	data, err := proto.Marshal(msg)
@@ -260,8 +260,15 @@ func (s *Store) query(ctx context.Context, stmt *sql.Stmt, args ...any) ([]Entry
 		}
 		e.Name = msg.GetName()
 		e.Files = make([]metadata.File, len(msg.GetFiles()))
+		var sum int64
 		for i, f := range msg.GetFiles() {
 			e.Files[i] = metadata.File{Path: f.GetPath(), Size: f.GetSize()}
+			sum += f.GetSize()
+		}
+		e.FileCount, e.TotalSize = int(msg.GetFileCount()), msg.GetTotalSize()
+		if e.FileCount == 0 {
+			// A row from before the count was stored: it holds every file.
+			e.FileCount, e.TotalSize = len(e.Files), sum
 		}
 		entries = append(entries, e)
 	}

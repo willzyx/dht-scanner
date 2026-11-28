@@ -10,7 +10,6 @@ const POLL_MS = 3000;
 const INITIAL = 100; // torrents loaded when the page opens
 const PAGE = 50; // torrents added by "Show older"
 const MAX_ROWS = 2000; // rows kept in the page; older ones are dropped
-const MAX_FILES_SHOWN = 2000;
 
 const list = document.getElementById("torrents");
 const olderButton = document.getElementById("older");
@@ -97,18 +96,18 @@ function torrentRow(torrent) {
   files.append(...fileItems(torrent.files));
   row.append(files);
 
-  const hidden = torrent.file_count - torrent.files.length;
-  if (hidden > 0) {
-    const more = el("button", "more", "Show " + formatCount(hidden, "more file"));
+  if (torrent.file_count > torrent.files.length) {
+    const more = el("button", "more", "Show more files");
     more.type = "button";
     more.addEventListener("click", async () => {
       more.disabled = true;
       try {
+        // The scanner keeps the first files of a torrent, not all of them.
         const full = await getJSON("/api/torrents/" + torrent.infohash);
-        files.replaceChildren(...fileItems(full.files.slice(0, MAX_FILES_SHOWN)));
-        const left = full.files.length - MAX_FILES_SHOWN;
+        files.replaceChildren(...fileItems(full.files));
+        const left = full.file_count - full.files.length;
         if (left > 0) {
-          more.replaceWith(el("div", "meta", "and " + formatCount(left, "more file") + ", see the API"));
+          more.replaceWith(el("div", "meta", "and " + formatCount(left, "more file") + " that the scanner did not keep"));
         } else {
           more.remove();
         }

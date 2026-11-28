@@ -13,27 +13,41 @@ import (
 // maxDepth bounds nesting so hostile input cannot exhaust the stack.
 const maxDepth = 64
 
+// DefaultMaxValues is how many values Decode builds before it gives up. A
+// decoded value costs far more memory than its two bytes of input ("de" is a
+// whole map), so without a limit a megabyte of input becomes a hundred
+// megabytes of maps. DHT packets and extension messages hold a few dozen
+// values; input that honestly holds more goes through DecodeDictLimit.
+const DefaultMaxValues = 4096
+
 // ErrSyntax is returned for malformed or truncated input.
 var ErrSyntax = errors.New("bencode: syntax error")
+
+// ErrTooManyValues is returned for input that holds more values than the
+// limit it is decoded with.
+var ErrTooManyValues = errors.New("bencode: too many values")
 
 // Dict is a decoded bencode dictionary.
 type Dict = map[string]any
 
 // Decode parses one value from the start of b and returns it with the number
 // of bytes consumed. Bytes after the value are left untouched, which is what
-// BEP 9 needs: a dictionary followed by raw piece data.
+// BEP 9 needs: a dictionary followed by raw piece data. Input holding more than
+// DefaultMaxValues values is refused with ErrTooManyValues.
 func Decode(b []byte) (any, int, error) {
-	d := decoder{b: b}
-	v, err := d.value(0)
-	if err != nil {
-		return nil, 0, err
-	}
-	return v, d.pos, nil
+	return decode(b, DefaultMaxValues)
 }
 
 // DecodeDict is Decode for input that must be a dictionary.
 func DecodeDict(b []byte) (Dict, int, error) {
-	v, n, err := Decode(b)
+	return DecodeDictLimit(b, DefaultMaxValues)
+}
+
+// DecodeDictLimit is DecodeDict with a limit of the caller's choosing. Every
+// string, integer, list and dictionary counts as one value, nested ones
+// included; dictionary keys are not counted.
+func DecodeDictLimit(b []byte, maxValues int) (Dict, int, error) {
+	v, n, err := decode(b, maxValues)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -44,15 +58,29 @@ func DecodeDict(b []byte) (Dict, int, error) {
 	return d, n, nil
 }
 
+func decode(b []byte, maxValues int) (any, int, error) {
+	d := decoder{b: b, left: maxValues}
+	v, err := d.value(0)
+	if err != nil {
+		return nil, 0, err
+	}
+	return v, d.pos, nil
+}
+
 type decoder struct {
-	b   []byte
-	pos int
+	b    []byte
+	pos  int
+	left int // values that may still be decoded
 }
 
 func (d *decoder) value(depth int) (any, error) {
 	if depth > maxDepth || d.pos >= len(d.b) {
 		return nil, ErrSyntax
 	}
+	if d.left <= 0 {
+		return nil, ErrTooManyValues
+	}
+	d.left--
 	switch c := d.b[d.pos]; {
 	case c == 'i':
 		d.pos++

@@ -102,11 +102,12 @@ func hash(b byte) [20]byte {
 // add stores a torrent with n files and returns its info hash in hex.
 func (f *fixture) add(b byte, name string, n int) string {
 	f.t.Helper()
-	files := make([]metadata.File, n)
-	for i := range files {
-		files[i] = metadata.File{Path: fmt.Sprintf("file%d.bin", i), Size: int64(i + 1)}
+	info := &metadata.Info{Name: name, Files: make([]metadata.File, n), FileCount: n}
+	for i := range info.Files {
+		info.Files[i] = metadata.File{Path: fmt.Sprintf("file%d.bin", i), Size: int64(i + 1)}
+		info.TotalSize += int64(i + 1)
 	}
-	if _, err := f.store.Add(hash(b), time.Unix(int64(b), 0), name, files); err != nil {
+	if _, err := f.store.Add(hash(b), time.Unix(int64(b), 0), info); err != nil {
 		f.t.Fatal(err)
 	}
 	return strings.Repeat(fmt.Sprintf("%02x", b), 20)
@@ -206,8 +207,11 @@ func TestEverythingButTheLoginFormNeedsASession(t *testing.T) {
 	if resp, _ := f.get("/static/style.css"); resp.StatusCode != http.StatusOK {
 		t.Errorf("GET /static/style.css: status %d, want 200", resp.StatusCode)
 	}
-	if resp, _ := f.get("/favicon.ico"); resp.StatusCode != http.StatusNoContent {
-		t.Errorf("GET /favicon.ico: status %d, want 204", resp.StatusCode)
+	for _, path := range []string{"/favicon.ico", "/static/favicon.svg"} {
+		resp, body := f.get(path)
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "image/svg+xml" || !strings.HasPrefix(body, "<svg") {
+			t.Errorf("GET %s: status %d, type %q; want the icon", path, resp.StatusCode, resp.Header.Get("Content-Type"))
+		}
 	}
 }
 
@@ -367,6 +371,37 @@ func TestListingsPreviewFilesAndTheTorrentPageHasThemAll(t *testing.T) {
 	}
 }
 
+// A torrent with more files than the scanner keeps is reported with its true
+// count and size next to the files there are.
+func TestTorrentWithMoreFilesThanAreKept(t *testing.T) {
+	f := newFixture(t)
+	info := &metadata.Info{
+		Name:      "huge",
+		Files:     []metadata.File{{Path: "a", Size: 1}, {Path: "b", Size: 2}},
+		FileCount: 100_000,
+		TotalSize: 1 << 50,
+	}
+	if _, err := f.store.Add(hash(1), time.Unix(1, 0), info); err != nil {
+		t.Fatal(err)
+	}
+	f.login()
+
+	listed := f.list("")[0]
+	if listed.FileCount != 100_000 || listed.TotalSize != 1<<50 || len(listed.Files) != 2 {
+		t.Errorf("listing: file_count=%d total_size=%d with %d files; want 100000, 2^50 and 2",
+			listed.FileCount, listed.TotalSize, len(listed.Files))
+	}
+	_, body := f.get("/api/torrents/" + strings.Repeat("01", 20))
+	var full torrentJSON
+	if err := json.Unmarshal([]byte(body), &full); err != nil {
+		t.Fatal(err)
+	}
+	if full.FileCount != 100_000 || full.TotalSize != 1<<50 || len(full.Files) != 2 {
+		t.Errorf("torrent: file_count=%d total_size=%d with %d files; want 100000, 2^50 and 2",
+			full.FileCount, full.TotalSize, len(full.Files))
+	}
+}
+
 func TestBadRequests(t *testing.T) {
 	f := newFixture(t)
 	f.add(1, "x", 1)
@@ -415,7 +450,8 @@ func TestSecurityHeaders(t *testing.T) {
 func TestHostileNamesStayData(t *testing.T) {
 	f := newFixture(t)
 	const hostile = `<script>alert(1)</script>"><img src=x onerror=alert(2)>`
-	if _, err := f.store.Add(hash(1), time.Unix(1, 0), hostile, []metadata.File{{Path: hostile, Size: 1}}); err != nil {
+	info := &metadata.Info{Name: hostile, Files: []metadata.File{{Path: hostile, Size: 1}}, FileCount: 1, TotalSize: 1}
+	if _, err := f.store.Add(hash(1), time.Unix(1, 0), info); err != nil {
 		t.Fatal(err)
 	}
 	f.login()

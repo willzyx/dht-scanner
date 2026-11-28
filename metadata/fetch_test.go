@@ -7,7 +7,10 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"reflect"
@@ -135,6 +138,7 @@ func TestFetchMultiPiece(t *testing.T) {
 	want := &Info{
 		Name:      "Wallet Setup",
 		Files:     []File{{"docs/readme.txt", 10}, {"setup.exe", 20}},
+		FileCount: 2,
 		TotalSize: 30,
 	}
 	if !reflect.DeepEqual(info, want) {
@@ -250,7 +254,7 @@ func TestParseInfoSingleFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := &Info{Name: utf8Name, Files: []File{{utf8Name, 700}}, TotalSize: 700}
+	want := &Info{Name: utf8Name, Files: []File{{utf8Name, 700}}, FileCount: 1, TotalSize: 700}
 	if !reflect.DeepEqual(info, want) {
 		t.Errorf("got %+v, want %+v", info, want)
 	}
@@ -285,6 +289,85 @@ func TestParseInfoSanitisesInvalidUTF8(t *testing.T) {
 	}
 	if want := "bad\uFFFDname"; info.Name != want {
 		t.Errorf("name = %q, want %q", info.Name, want)
+	}
+}
+
+func TestParseInfoKeepsTheFirstFilesAndCountsThemAll(t *testing.T) {
+	const n = 1000
+	files := make([]any, n)
+	tree := bencode.Dict{}
+	for i := range n {
+		name := fmt.Sprintf("%04d.bin", i)
+		files[i] = bencode.Dict{"length": i, "path": []any{"dir", name}}
+		tree[name] = bencode.Dict{"": bencode.Dict{"length": i}}
+	}
+	for layout, raw := range map[string][]byte{
+		"v1": bencode.Encode(bencode.Dict{"name": "many", "files": files}),
+		"v2": bencode.Encode(bencode.Dict{"name": "many", "file tree": bencode.Dict{"dir": tree}}),
+	} {
+		info, err := ParseInfo(raw)
+		if err != nil {
+			t.Fatalf("%s: %v", layout, err)
+		}
+		if info.FileCount != n || info.TotalSize != n*(n-1)/2 {
+			t.Errorf("%s: %d files of %d bytes, want %d of %d", layout, info.FileCount, info.TotalSize, n, n*(n-1)/2)
+		}
+		if len(info.Files) != MaxFiles {
+			t.Fatalf("%s: %d files kept, want %d", layout, len(info.Files), MaxFiles)
+		}
+		if first, last := info.Files[0], info.Files[MaxFiles-1]; first != (File{"dir/0000.bin", 0}) || last != (File{"dir/0149.bin", 149}) {
+			t.Errorf("%s: kept %+v to %+v, want the first %d files", layout, first, last, MaxFiles)
+		}
+	}
+}
+
+func TestParseInfoCutsLongNames(t *testing.T) {
+	// Two bytes a letter, and the limit falls in the middle of one.
+	long := "x" + strings.Repeat("\u0444", MaxNameLen)
+	raw := bencode.Encode(bencode.Dict{
+		"name":  long,
+		"files": []any{bencode.Dict{"length": 1, "path": []any{long, long}}},
+	})
+	info, err := ParseInfo(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := long[:MaxNameLen-1]
+	if info.Name != want {
+		t.Errorf("name is %d bytes, want the first %d", len(info.Name), len(want))
+	}
+	if got := info.Files[0].Path; got != want {
+		t.Errorf("path is %d bytes, want the first %d", len(got), len(want))
+	}
+}
+
+func TestParseInfoBoundsSizes(t *testing.T) {
+	file := func(size int64) any { return bencode.Dict{"length": size, "path": []any{"f"}} }
+
+	info, err := ParseInfo(bencode.Encode(bencode.Dict{"name": "n", "files": []any{file(-5), file(7)}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Files[0].Size != 0 || info.TotalSize != 7 {
+		t.Errorf("a negative size: file %d, total %d; want 0 and 7", info.Files[0].Size, info.TotalSize)
+	}
+
+	info, err = ParseInfo(bencode.Encode(bencode.Dict{"name": "n", "files": []any{file(math.MaxInt64), file(math.MaxInt64)}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.TotalSize != math.MaxInt64 {
+		t.Errorf("total of two huge files = %d, want it to stop at the largest int64", info.TotalSize)
+	}
+}
+
+// A dictionary made of nothing but empty entries is the cheapest way to make
+// the decoder allocate: two bytes of input for a map. It has to be refused
+// rather than counted.
+func TestParseInfoRefusesTooManyValues(t *testing.T) {
+	raw := []byte("d5:filesl" + strings.Repeat("de", maxInfoValues) + "e4:name1:xe")
+	if _, err := ParseInfo(raw); !errors.Is(err, bencode.ErrTooManyValues) {
+		t.Errorf("err = %v, want ErrTooManyValues", err)
 	}
 }
 

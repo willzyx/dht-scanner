@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"dht-scanner/metadata"
 )
 
@@ -36,6 +38,15 @@ func hash(b byte) [20]byte {
 
 var ctx = context.Background()
 
+// torrent describes a torrent that has these files and no others.
+func torrent(name string, files []metadata.File) *metadata.Info {
+	info := &metadata.Info{Name: name, Files: files, FileCount: len(files)}
+	for _, f := range files {
+		info.TotalSize += f.Size
+	}
+	return info
+}
+
 func ids(entries []Entry) []int64 {
 	out := make([]int64, len(entries))
 	for i, e := range entries {
@@ -52,7 +63,7 @@ func TestAddHasGet(t *testing.T) {
 	if s.Has(hash(1)) {
 		t.Fatal("Has is true in an empty store")
 	}
-	fresh, err := s.Add(hash(1), found, "Example", files)
+	fresh, err := s.Add(hash(1), found, torrent("Example", files))
 	if err != nil || !fresh {
 		t.Fatalf("Add = %v, %v; want true, nil", fresh, err)
 	}
@@ -64,12 +75,9 @@ func TestAddHasGet(t *testing.T) {
 	if err != nil || got == nil {
 		t.Fatalf("Get = %v, %v", got, err)
 	}
-	want := &Entry{ID: got.ID, InfoHash: hash(1), FoundAt: found, Name: "Example", Files: files}
+	want := &Entry{ID: got.ID, InfoHash: hash(1), FoundAt: found, Name: "Example", Files: files, FileCount: 2, TotalSize: 10 + 1<<40}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v, want %+v", got, want)
-	}
-	if total := got.TotalSize(); total != 10+1<<40 {
-		t.Errorf("TotalSize = %d", total)
 	}
 
 	if missing, err := s.Get(ctx, hash(2)); missing != nil || err != nil {
@@ -80,10 +88,10 @@ func TestAddHasGet(t *testing.T) {
 func TestAddKeepsTheFirstVersion(t *testing.T) {
 	s := newStore(t)
 	first := time.Unix(1000, 0).UTC()
-	if _, err := s.Add(hash(1), first, "first", nil); err != nil {
+	if _, err := s.Add(hash(1), first, torrent("first", nil)); err != nil {
 		t.Fatal(err)
 	}
-	fresh, err := s.Add(hash(1), first.Add(time.Hour), "second", nil)
+	fresh, err := s.Add(hash(1), first.Add(time.Hour), torrent("second", nil))
 	if err != nil || fresh {
 		t.Fatalf("second Add = %v, %v; want false, nil", fresh, err)
 	}
@@ -99,7 +107,7 @@ func TestAddKeepsTheFirstVersion(t *testing.T) {
 func TestListings(t *testing.T) {
 	s := newStore(t)
 	for i := 1; i <= 5; i++ {
-		if _, err := s.Add(hash(byte(i)), time.Unix(int64(i), 0), fmt.Sprint("t", i), nil); err != nil {
+		if _, err := s.Add(hash(byte(i)), time.Unix(int64(i), 0), torrent(fmt.Sprint("t", i), nil)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -133,8 +141,8 @@ func TestListings(t *testing.T) {
 func TestPurge(t *testing.T) {
 	s := newStore(t)
 	now := time.Unix(1_000_000, 0)
-	s.Add(hash(1), now.Add(-8*24*time.Hour), "old", nil)
-	s.Add(hash(2), now.Add(-6*24*time.Hour), "recent", nil)
+	s.Add(hash(1), now.Add(-8*24*time.Hour), torrent("old", nil))
+	s.Add(hash(2), now.Add(-6*24*time.Hour), torrent("recent", nil))
 
 	n, err := s.Purge(now.Add(-7 * 24 * time.Hour))
 	if err != nil || n != 1 {
@@ -148,7 +156,7 @@ func TestPurge(t *testing.T) {
 	}
 	// A purged torrent counts as new when it is found again, and its id is
 	// not reused, so a reader following the list by id still sees it.
-	fresh, err := s.Add(hash(1), now, "old", nil)
+	fresh, err := s.Add(hash(1), now, torrent("old", nil))
 	if err != nil || !fresh {
 		t.Fatalf("Add after purge = %v, %v; want true, nil", fresh, err)
 	}
@@ -163,7 +171,7 @@ func TestReopenKeepsTorrents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Add(hash(7), time.Unix(42, 0), "kept", []metadata.File{{Path: "a", Size: 1}}); err != nil {
+	if _, err := s.Add(hash(7), time.Unix(42, 0), torrent("kept", []metadata.File{{Path: "a", Size: 1}})); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
@@ -196,7 +204,7 @@ func TestRoundTripOfAwkwardTorrents(t *testing.T) {
 		4: nil,
 	}
 	for b, files := range cases {
-		if _, err := s.Add(hash(b), time.Unix(1, 0), name, files); err != nil {
+		if _, err := s.Add(hash(b), time.Unix(1, 0), torrent(name, files)); err != nil {
 			t.Fatal(err)
 		}
 		got, err := s.Get(ctx, hash(b))
@@ -217,6 +225,49 @@ func TestRoundTripOfAwkwardTorrents(t *testing.T) {
 	}
 }
 
+// The count and the size of a torrent are its own, not those of the files
+// that were kept for it.
+func TestCountAndSizeCoverTheFilesLeftOut(t *testing.T) {
+	s := newStore(t)
+	info := &metadata.Info{
+		Name:      "huge",
+		Files:     []metadata.File{{Path: "a", Size: 1}, {Path: "b", Size: 2}},
+		FileCount: 100_000,
+		TotalSize: 1 << 50,
+	}
+	if _, err := s.Add(hash(1), time.Unix(1, 0), info); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Get(ctx, hash(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.FileCount != 100_000 || got.TotalSize != 1<<50 || len(got.Files) != 2 {
+		t.Errorf("got %d files of %d bytes with %d kept; want 100000, 2^50 and 2", got.FileCount, got.TotalSize, len(got.Files))
+	}
+}
+
+// A row written before the count and the size were stored holds every file,
+// and the two are worked out from them.
+func TestRowsWithoutACountAreCountedFromTheirFiles(t *testing.T) {
+	s := newStore(t)
+	old, err := proto.Marshal(&Torrent{Name: "old", Files: []*TorrentFile{{Path: "a", Size: 3}, {Path: "b", Size: 4}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := hash(1)
+	if _, err := s.insert.Exec(h[:], int64(1), old); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Get(ctx, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.FileCount != 2 || got.TotalSize != 7 {
+		t.Errorf("got %d files of %d bytes, want 2 of 7", got.FileCount, got.TotalSize)
+	}
+}
+
 func TestConcurrentWritersAndReaders(t *testing.T) {
 	s := newStore(t)
 	const writers, each = 8, 50
@@ -226,7 +277,7 @@ func TestConcurrentWritersAndReaders(t *testing.T) {
 			for i := range each {
 				var h [20]byte
 				h[0], h[1] = byte(w), byte(i)
-				if _, err := s.Add(h, time.Unix(1, 0), "x", nil); err != nil {
+				if _, err := s.Add(h, time.Unix(1, 0), torrent("x", nil)); err != nil {
 					done <- err
 					return
 				}

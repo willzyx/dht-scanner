@@ -1,6 +1,7 @@
 package bencode
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -70,5 +71,27 @@ func TestDecodeRejectsMalformed(t *testing.T) {
 func TestDecodeDictRejectsNonDict(t *testing.T) {
 	if _, _, err := DecodeDict([]byte("li1ee")); err == nil {
 		t.Error("DecodeDict accepted a list")
+	}
+}
+
+func TestDecodeLimitsTheNumberOfValues(t *testing.T) {
+	// A list of n empty dictionaries is n+1 values in 2n+2 bytes.
+	list := func(n int) []byte { return []byte("l" + strings.Repeat("de", n) + "e") }
+
+	if _, _, err := Decode(list(DefaultMaxValues - 1)); err != nil {
+		t.Errorf("%d values: %v", DefaultMaxValues, err)
+	}
+	if _, _, err := Decode(list(DefaultMaxValues)); !errors.Is(err, ErrTooManyValues) {
+		t.Errorf("%d values: err = %v, want ErrTooManyValues", DefaultMaxValues+1, err)
+	}
+
+	// The dictionary itself, a string and a list of two integers: five values.
+	// The keys do not count.
+	in := []byte("d1:a1:x1:bli1ei2eee")
+	if _, _, err := DecodeDictLimit(in, 5); err != nil {
+		t.Errorf("limit 5: %v", err)
+	}
+	if _, _, err := DecodeDictLimit(in, 4); !errors.Is(err, ErrTooManyValues) {
+		t.Errorf("limit 4: err = %v, want ErrTooManyValues", err)
 	}
 }

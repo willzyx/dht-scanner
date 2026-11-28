@@ -46,7 +46,7 @@ const (
 	defaultLimit = 50
 	maxLimit     = 200
 	// previewFiles is how many files a torrent carries in a listing; the rest
-	// come with the torrent's own URL.
+	// of those kept come with the torrent's own URL.
 	previewFiles = 5
 )
 
@@ -143,10 +143,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /login", s.loginForm)
 	mux.HandleFunc("POST /login", s.loginSubmit)
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(s.static)))
-	// Browsers ask for an icon on their own; there is none, and saying so
-	// plainly keeps a 404 out of their console.
+	// The pages name their icon themselves; this is for whatever asks at the
+	// address browsers have always tried first.
 	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
+		http.ServeFileFS(w, r, s.static, "favicon.svg")
 	})
 
 	mux.HandleFunc("POST /logout", s.logout)
@@ -381,7 +381,7 @@ type torrentJSON struct {
 }
 
 // toJSON converts a stored entry, keeping at most maxFiles of its files; a
-// negative maxFiles keeps them all.
+// negative maxFiles keeps all that are stored.
 func toJSON(e *store.Entry, maxFiles int) torrentJSON {
 	n := len(e.Files)
 	if maxFiles >= 0 {
@@ -396,8 +396,8 @@ func toJSON(e *store.Entry, maxFiles int) torrentJSON {
 		InfoHash:  hex.EncodeToString(e.InfoHash[:]),
 		FoundAt:   e.FoundAt.Format(time.RFC3339),
 		Name:      e.Name,
-		TotalSize: e.TotalSize(),
-		FileCount: len(e.Files),
+		TotalSize: e.TotalSize,
+		FileCount: e.FileCount,
 		Files:     files,
 	}
 }

@@ -1,3 +1,11 @@
+name: dht-scanner
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
 services:
   crawler:
     build: .
@@ -8,13 +16,18 @@ services:
       - tor
     # Host networking is the right choice for a DHT node: other nodes must be
     # able to reach the UDP port, and Docker's NAT would get in the way.
-    # With a bridge network use instead:
-    #   ports: ["6881:6881/udp"]
-    # and point -proxy at socks5://tor:9050.
     network_mode: host
+    environment:
+      # The password of the web page, from the .env file next to this one.
+      # Compose refuses to work without it.
+      WEB_PASSWORD: ${WEB_PASSWORD:?set WEB_PASSWORD in .env, see .env.example}
     # Metadata downloads (TCP) go through Tor. DHT traffic is UDP, which Tor
     # cannot carry, so it still leaves from this host's own address.
     # Drop the -proxy argument to connect to peers directly.
+    #
+    # The web page and the API speak plain HTTP and listen on localhost only.
+    # To reach them from elsewhere put a TLS reverse proxy in front, or use an
+    # SSH tunnel; do not change -http to a public address without one.
     #
     # The crawler throttles itself through two queues. Their sizes are
     # thresholds, not hard limits: nothing is discarded when one is crossed.
@@ -27,15 +40,23 @@ services:
     # Timeouts:
     #   -fetch-timeout 30s one peer: connecting through Tor plus the download
     #   -dht-timeout 5s    waiting for a DHT node's reply
-    command: ["-addr", ":6881", "-proxy", "socks5://127.0.0.1:9050"]
-    # Torrents (JSON Lines) go to stdout, statistics to stderr:
-    #   docker logs -f dht-crawler 2>/dev/null     # torrents only
-    #   docker logs -f dht-crawler >/dev/null      # statistics only
-    logging:
-      driver: json-file
-      options:
-        max-size: "50m"
-        max-file: "5"
+    # Storage:
+    #   -keep 168h         how long a torrent stays in the database
+    command:
+      - -addr=:6881
+      - -proxy=socks5://127.0.0.1:9050
+      - -db=/data/dht-scanner.db
+      - -http=127.0.0.1:8080
+    volumes:
+      - data:/data
+    # The scanner writes to its volume and nowhere else. SQLite may want a
+    # temporary file now and then, hence /tmp in memory.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
 
   tor:
     build: ./tor
@@ -45,8 +66,8 @@ services:
     # Reachable from the host only, where the crawler runs.
     ports:
       - "127.0.0.1:9050:9050"
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "2"
+    logging: *logging
+
+volumes:
+  data:
+    name: dht-scanner-data

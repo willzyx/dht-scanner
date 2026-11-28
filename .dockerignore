@@ -1,10 +1,18 @@
 .git/
 .idea/
+.env
+.env.example
 *.jsonl
+*.db
+*.db-wal
+*.db-shm
+# Generated inside the image, so a stale local copy cannot get in.
+*.pb.go
 .gitignore
 .editorconfig
 .dockerignore
 Dockerfile
 docker-compose.yml
 LICENSE
+README.md
 tor/

@@ -53,7 +53,7 @@ Once the hash queue has filled, the workers set the pace of everything: the craw
 
 It is light. A few minutes after the start the scanner uses about 14 MB of RAM and Tor about 65 MB, 1 to 2% of a core each. The images are 27 MB and 53 MB. Nothing in the scanner grows with the time it runs: its queues and its memories of what it has seen have a fixed size. A run of several days has not been measured all the same.
 
-What strangers send is bounded too, see [Limits on what a torrent may be](#limits-on-what-a-torrent-may-be). The scanner's container may use 1 GB (`mem_limit` in [docker-compose.yml](docker-compose.yml)); past that Docker restarts it and leaves the rest of the host alone.
+What strangers send is bounded too, see [Limits on what a torrent may be](#limits-on-what-a-torrent-may-be). The scanner's container may use 256 MB (`mem_limit` in [docker-compose.yml](docker-compose.yml)). That is a ceiling and not what it takes: past it Docker restarts the container and leaves the rest of the host alone.
 
 ## Setup
 
@@ -150,14 +150,15 @@ A torrent's description is written by whoever made the torrent, and the only thi
 
 | Limit | Value | Past it |
 |---|---|---|
-| Metadata of one torrent | 4 MB (`-max-meta-size`) | the torrent is not fetched |
-| Values in the metadata (every string, number, list and dictionary) | 500 000, room for about a hundred thousand files | the torrent is refused |
+| Metadata of one torrent | 1 MB (`-max-meta-size`) | the torrent is not downloaded: the peer says the size first, and the connection is dropped there |
+| One message from a peer | 32 KB, twice a piece of metadata | the peer is given up on |
+| Values in the metadata (every string, number, list and dictionary) | 250 000, room for about fifty thousand files | the torrent is refused |
 | Files kept | the first 150 | the rest are counted and sized, not stored |
 | Name and each file path | 1024 bytes | cut |
 | A file's size | from 0 up | a negative size counts as 0 |
 | Values in one DHT packet or peer message | 4096 | the packet is ignored, the peer is given up on |
 
-The limit on values is what keeps memory in check: decoded, two bytes of metadata can become a map, and without it 10 MB of nothing but empty entries took 1.4 GB to read. With it the same input is refused after 65 MB, and only one description is decoded at a time. The worst the downloads themselves can hold is `-workers` times `-max-meta-size`: 400 MB with the proxy defaults, and 4 GB with the 1000 workers of a scanner run without a proxy, so lower one of the two there if the machine is small.
+The limit on values is what keeps memory in check: decoded, two bytes of metadata can become a map, and without it 10 MB of nothing but empty entries took 1.4 GB to read. With it such input is refused after 33 MB, and only one description is decoded at a time. The worst the downloads themselves can hold is `-workers` times `-max-meta-size`: 100 MB with the proxy defaults, and 1 GB with the 1000 workers of a scanner run without a proxy, so lower `-workers` there or raise `mem_limit`.
 
 A refused torrent is not stored, so it is fetched and refused again when its hash comes round, like any other failure. Torrents stored before the 150-file limit keep all their files until they expire.
 
@@ -175,7 +176,7 @@ The flags go into `command` in [docker-compose.yml](docker-compose.yml). Besides
 | `-keep` | `168h` | how long a torrent stays in the database; `0` keeps everything |
 | `-http` | `127.0.0.1:8468` | address of the web page and the API; empty turns them off |
 | `-rate` | 500 | upper limit on nodes visited per second; in practice `-dht-crawl` and the hash queue bind first |
-| `-max-meta-size` | 4194304 | largest metadata accepted, in bytes; the workers together can hold `-workers` times this |
+| `-max-meta-size` | 1048576 | largest metadata accepted, in bytes; a torrent with more is not downloaded |
 | `-v` | off | log every failed metadata download with its reason |
 | `-allow-private` | off | turns the address filter off; for tests on a closed network only |
 

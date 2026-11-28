@@ -33,9 +33,12 @@ const (
 	msgReject = 2
 
 	// Regular messages are skipped unread, so the cap only guards against
-	// nonsense lengths. Extended messages are buffered and capped tighter.
+	// nonsense lengths. Extended messages are buffered, and the buffer is
+	// made on the strength of the length alone, before a byte of the message
+	// has come. The largest one there is reason to expect is a metadata piece
+	// with its short header; the cap is twice that.
 	maxMessageLen  = 8 << 20
-	maxExtendedLen = 1 << 20
+	maxExtendedLen = 2 * pieceLen
 )
 
 // Fetcher downloads info dictionaries.

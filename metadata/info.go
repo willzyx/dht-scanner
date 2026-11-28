@@ -21,10 +21,10 @@ const (
 	// longer ones are cut.
 	MaxNameLen = 1024
 	// maxInfoValues is the number of bencoded values an info dictionary may
-	// hold, which leaves room for about a hundred thousand files. Past it the
+	// hold, which leaves room for about fifty thousand files. Past it the
 	// torrent is refused: its files could not even be counted without
 	// building all of them in memory.
-	maxInfoValues = 500_000
+	maxInfoValues = 250_000
 )
 
 // File is one file of a torrent.

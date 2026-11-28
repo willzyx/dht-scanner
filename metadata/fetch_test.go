@@ -244,6 +244,15 @@ func TestReadExtendedRejectsHugeMessage(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "too large") {
 		t.Errorf("err = %v, want a size error", err)
 	}
+
+	// An extended message is held in memory, so its limit is much lower, and
+	// it is applied before the message is read.
+	msg := binary.BigEndian.AppendUint32(nil, maxExtendedLen+1)
+	msg = append(msg, extended)
+	_, err = readExtended(bufio.NewReader(bytes.NewReader(msg)))
+	if err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Errorf("extended message: err = %v, want a size error", err)
+	}
 }
 
 func TestParseInfoSingleFile(t *testing.T) {

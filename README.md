@@ -88,7 +88,7 @@ In a 34-minute run through Tor the scanner found 579 torrents, about 17 a minute
 
 ## The web page
 
-One page: the latest torrents, newest on top. Each shows when it was found, its name, total size, number of files, info hash and its first five files; a link under it loads the rest. Every three seconds the page asks for what was found since and puts it on top. A line at the top shows how many torrents are stored and how busy the scanner is. There is no search.
+One page: the latest torrents, newest on top. It opens with the latest hundred. Each shows when it was found, its name, total size, number of files, info hash and its first five files; a link under it loads the rest. Every three seconds the page asks for what was found since and puts it on top. A line at the top shows how many torrents are stored and how busy the scanner is. There is no search.
 
 - **Password.** The page and the API need a session, which the login form opens with `WEB_PASSWORD`. A session lasts seven days and lives in the scanner's memory, so a restart logs everyone out. Five wrong passwords from one address within a minute and that address has to wait.
 - **Plain HTTP, localhost only.** There is no TLS in the scanner. To use the page from another machine, open an SSH tunnel (`ssh -L 8080:127.0.0.1:8080 host`) or put a reverse proxy with TLS in front. Changing `-http` to a public address without one sends the password and the session cookie in clear text.

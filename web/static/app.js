@@ -7,7 +7,8 @@
 // the page through textContent, never as HTML.
 
 const POLL_MS = 3000;
-const PAGE = 50;
+const INITIAL = 100; // torrents loaded when the page opens
+const PAGE = 50; // torrents added by "Show older"
 const MAX_ROWS = 2000; // rows kept in the page; older ones are dropped
 const MAX_FILES_SHOWN = 2000;
 
@@ -162,11 +163,11 @@ async function loadOlder() {
 
 async function start() {
   try {
-    const data = await getJSON("/api/torrents?limit=" + PAGE);
+    const data = await getJSON("/api/torrents?limit=" + INITIAL);
     showOlder(data.torrents);
     if (data.torrents.length > 0) newestId = data.torrents[0].id;
     empty.hidden = data.torrents.length > 0;
-    olderButton.hidden = data.torrents.length < PAGE;
+    olderButton.hidden = data.torrents.length < INITIAL;
   } catch (err) {
     notice.textContent = "Could not load the list. Retrying...";
     notice.hidden = false;
